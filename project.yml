@@ -1,0 +1,66 @@
+name: MuseTranslate
+options:
+  bundleIdPrefix: com.muse
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+targets:
+  MuseTranslate:
+    type: application
+    platform: iOS
+    sources:
+      - MuseTranslate
+      - Shared
+    info:
+      path: MuseTranslate/Info.plist
+      properties:
+        CFBundleDisplayName: 缪斯翻译
+        UILaunchStoryboardName: ""
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        NSMicrophoneUsageDescription: 缪斯翻译需要用麦克风听你说中文，再翻译成英文。
+        NSSpeechRecognitionUsageDescription: 缪斯翻译需要把你说的中文识别成文字。
+        UIBackgroundModes:
+          - audio
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    entitlements:
+      path: MuseTranslate/MuseTranslate.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.muse.translate
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.muse.translate
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+    dependencies:
+      - target: BroadcastExtension
+        embed: true
+  BroadcastExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - BroadcastExtension
+      - Shared
+    info:
+      path: BroadcastExtension/Info.plist
+      properties:
+        CFBundleDisplayName: 缪斯屏幕翻译
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.broadcast-services-upload
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
+          RPExternalApplicationName: 缪斯翻译
+    entitlements:
+      path: BroadcastExtension/BroadcastExtension.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.muse.translate
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.muse.translate.broadcast
