@@ -8,7 +8,7 @@
    - Broadcast Upload Extension（ReplayKit）读屏，节流 2fps、帧宽压到 720px（扩展内存上限约 50MB）
    - Vision OCR 识别屏幕英文，Apple Translation framework（iOS 18+）翻译成中文
    - 画中画（PiP）悬浮窗显示「截图 + 中文译文盖在英文原位置」，浮在其他 App 之上、不挡点击，可拖动、可滑到屏幕边缘隐藏
-2. **语音翻译**：说中文（Speech 识别）→ 英文大字显示 → 英文朗读（可读给 Siri）+ 慢速朗读 + 复制
+2. **语音翻译**：说中文（Speech 识别）→ 英文大字显示 → 「3 秒后朗读」延迟朗读给 Siri（点后长按侧边键唤醒 Siri，可取消；优先 premium/enhanced 美式嗓音、rate 0.42、走扬声器）+ 慢速立即朗读跟读 + 复制。同机播放受回声消除影响，Siri 不保证识别，识别不了可用复制 + Type to Siri。
 3. **记录**：中英文对照历史（SwiftData），可回放朗读、复制、删除、搜索
 4. **反向翻译**：英文粘贴进来翻中文，可朗读中文
 5. 界面全简体中文、大字体
@@ -27,7 +27,7 @@ project.yml           XcodeGen 工程定义（生成 .xcodeproj）
 - 扩展 Bundle ID：`com.muse.translate.broadcast`
 - App Group（工程声明值）：`group.com.muse.translate`
 - 最低系统：iOS 18.0（Translation framework 需要）
-- 当前版本：1.1（build 2）
+- 当前版本：1.1（build 3）
 
 ### 免费签名的 App Group 改写（1.1 修复）
 

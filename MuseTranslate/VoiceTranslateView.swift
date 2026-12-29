@@ -59,11 +59,24 @@ struct VoiceTranslateView: View {
                     Text(englishOutput)
                         .font(.system(size: 34, weight: .bold))
                         .textSelection(.enabled)
+                    if let seconds = speaker.countdownSeconds {
+                        Text("\(seconds) 秒后朗读，现在长按侧边键唤醒 Siri")
+                            .font(.title3.bold())
+                            .foregroundStyle(.orange)
+                    }
                     HStack(spacing: 12) {
                         Button {
-                            speaker.speakEnglish(englishOutput)
+                            if speaker.countdownSeconds != nil {
+                                speaker.cancelDelayedSpeech()
+                            } else {
+                                speaker.speakEnglishDelayed(englishOutput)
+                            }
                         } label: {
-                            Label("朗读英文（读给 Siri）", systemImage: "speaker.wave.3.fill")
+                            Label(speaker.countdownSeconds == nil
+                                  ? "3 秒后朗读（读给 Siri）"
+                                  : "取消朗读",
+                                  systemImage: speaker.countdownSeconds == nil
+                                  ? "speaker.wave.3.fill" : "stop.circle.fill")
                                 .frame(maxWidth: .infinity, minHeight: 56)
                         }
                         .buttonStyle(.borderedProminent)
@@ -85,6 +98,9 @@ struct VoiceTranslateView: View {
                         }
                         .buttonStyle(.bordered)
                     }
+                    Text("读给 Siri 前把音量开大，句子里不用写 Hey Siri。本机播放 Siri 不一定能识别；识别不了就点「复制」，再用 Type to Siri（打字给 Siri）粘贴发送。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
 
                 Divider()
