@@ -113,7 +113,10 @@ final class GuideService: ObservableObject {
 enum GuideRenderer {
     static func render(frame: UIImage, instruction: GuideInstruction?) -> UIImage {
         let size = frame.size
-        let renderer = UIGraphicsImageRenderer(size: size)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
         return renderer.image { ctx in
             frame.draw(in: CGRect(origin: .zero, size: size))
             guard let instruction else { return }
@@ -220,10 +223,12 @@ struct GuideView: View {
                     .foregroundStyle(.secondary)
 
                 Text("第三步：开悬浮窗并开始指引").font(.title3.bold())
-                PiPLayerHost(layer: pip.displayLayer)
-                    .frame(width: 180, height: 320)
-                    .background(Color.black)
-                    .cornerRadius(12)
+                // 注意：这里不再挂 PiP 画面层。画面层只能有一个父层，
+                // 指引页和翻译页各挂一份会互相抢走，导致翻译页预览
+                // 和悬浮窗全黑（build 9 真机实测）。画面层只挂在
+                // 「屏幕翻译」页，指引共用同一个悬浮窗。
+                Text(pip.frameDiagnosticText)
+                    .font(.footnote).foregroundStyle(.secondary)
                 HStack(spacing: 12) {
                     Button {
                         if session.isEmpty {

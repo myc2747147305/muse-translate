@@ -124,7 +124,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
             if scale < 1 {
                 image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             }
-            guard let cgImage = ciContext.createCGImage(image, from: image.extent) else { return }
+            guard let cgImage = ciContext.createCGImage(
+                image, from: image.extent, format: .BGRA8,
+                colorSpace: CGColorSpace(name: CGColorSpace.sRGB)) else { return }
 
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = .accurate

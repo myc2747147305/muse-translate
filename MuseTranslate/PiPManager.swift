@@ -2,6 +2,7 @@ import AVKit
 import UIKit
 import CoreMedia
 import CoreVideo
+import CoreImage
 
 /// 画中画悬浮窗：把「屏幕截图 + 中文译文盖在英文原位置」的画面
 /// 以视频帧形式喂给 PiP 小窗。小窗浮在其他 App 之上、不挡点击，
@@ -24,6 +25,10 @@ final class PiPManager: NSObject, ObservableObject,
     @Published private(set) var isPossible: Bool = false
     /// 给界面显示的真实状态（中文）。
     @Published private(set) var statusText: String = "悬浮窗还没打开。"
+    /// 渲染诊断：最后一帧送入画面层的结果，界面直接显示方便真机定位黑屏。
+    @Published private(set) var frameDiagnosticText: String = "画面层还没收到帧。"
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private var enqueuedFrameCount = 0
 
     let displayLayer = AVSampleBufferDisplayLayer()
     private var controller: AVPictureInPictureController?
@@ -116,49 +121,76 @@ final class PiPManager: NSObject, ObservableObject,
     }
 
     private func enqueueFrame(image: UIImage) {
-        guard let cgImage = image.cgImage else { return }
+        guard let cgImage = image.cgImage else {
+            frameDiagnosticText = "画面层失败：合成图没有底层像素（cgImage 为空）。"
+            return
+        }
         if displayLayer.status == .failed {
             displayLayer.flush()
         }
-        let width = cgImage.width, height = cgImage.height
+        // 关键修复（build 10）：合成图以前按屏幕 3 倍缩放生成，
+        // 720 宽的帧变成 2160×4600 多、单帧 40MB，像素缓冲创建/
+        // 入队容易失败且失败被静默吞掉，表现为预览和悬浮窗全黑。
+        // 现在渲染端已固定 1 倍，这里再兜底把宽度压到 720 以内。
+        var ciImage = CIImage(cgImage: cgImage)
+        let srcW = CGFloat(cgImage.width), srcH = CGFloat(cgImage.height)
+        if srcW > 720 {
+            let s = 720 / srcW
+            ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: s, y: s))
+        }
+        let width = Int(ciImage.extent.width.rounded())
+        let height = Int(ciImage.extent.height.rounded())
+        guard width > 0, height > 0 else {
+            frameDiagnosticText = "画面层失败：帧尺寸为零（原图 \(cgImage.width)×\(cgImage.height)）。"
+            return
+        }
         var pixelBuffer: CVPixelBuffer?
         let attrs: [String: Any] = [
             kCVPixelBufferCGImageCompatibilityKey as String: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
         ]
-        guard CVPixelBufferCreate(kCFAllocatorDefault, width, height,
+        let createStatus = CVPixelBufferCreate(kCFAllocatorDefault, width, height,
                                   kCVPixelFormatType_32BGRA, attrs as CFDictionary,
-                                  &pixelBuffer) == kCVReturnSuccess,
-              let buffer = pixelBuffer else { return }
-
-        CVPixelBufferLockBaseAddress(buffer, [])
-        if let context = CGContext(
-            data: CVPixelBufferGetBaseAddress(buffer),
-            width: width, height: height, bitsPerComponent: 8,
-            bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
-                | CGBitmapInfo.byteOrder32Little.rawValue) {
-            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+                                  &pixelBuffer)
+        guard createStatus == kCVReturnSuccess, let buffer = pixelBuffer else {
+            frameDiagnosticText = "画面层失败：像素缓冲创建失败（\(width)×\(height)，错误码 \(createStatus)）。"
+            return
         }
-        CVPixelBufferUnlockBaseAddress(buffer, [])
+        // 用 CoreImage 把图渲染进像素缓冲并明确 sRGB，
+        // 替代手写 CGContext 绘制（色彩空间/字节序出问题时会整帧发黑且无报错）。
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey,
+                              kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey,
+                              kCVImageBufferTransferFunction_sRGB, .shouldPropagate)
+        CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey,
+                              kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+        ciContext.render(ciImage, to: buffer, bounds: ciImage.extent, colorSpace: srgb)
 
         var formatDescription: CMVideoFormatDescription?
         CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
                                                      imageBuffer: buffer,
                                                      formatDescriptionOut: &formatDescription)
-        guard let formatDescription else { return }
+        guard let formatDescription else {
+            frameDiagnosticText = "画面层失败：帧格式描述创建失败（\(width)×\(height)）。"
+            return
+        }
 
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: 2),
-            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            presentationTimeStamp: displayLayer.controlTimebase.map { CMTimebaseGetTime($0) }
+                ?? CMClockGetTime(CMClockGetHostTimeClock()),
             decodeTimeStamp: .invalid)
         var sampleBuffer: CMSampleBuffer?
         CMSampleBufferCreateReadyWithImageBuffer(
             allocator: kCFAllocatorDefault, imageBuffer: buffer,
             formatDescription: formatDescription, sampleTiming: &timing,
             sampleBufferOut: &sampleBuffer)
-        guard let sampleBuffer else { return }
+        guard let sampleBuffer else {
+            frameDiagnosticText = "画面层失败：样本缓冲创建失败（\(width)×\(height)）。"
+            return
+        }
         // 直播帧：让系统立即显示，不要按时间戳排队等待。
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(
             sampleBuffer, createIfNecessary: true),
@@ -171,12 +203,24 @@ final class PiPManager: NSObject, ObservableObject,
                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
         }
         displayLayer.enqueue(sampleBuffer)
+        enqueuedFrameCount += 1
+        let layerState: String
+        switch displayLayer.status {
+        case .unknown: layerState = "等待中"
+        case .rendering: layerState = "正在显示"
+        case .failed: layerState = "失败：\(displayLayer.error?.localizedDescription ?? "未知")"
+        @unknown default: layerState = "未知状态"
+        }
+        frameDiagnosticText = "画面层已送入第 \(enqueuedFrameCount) 帧 · \(width)×\(height) · 状态：\(layerState)"
     }
 
     /// 中文占位图：广播还没开始 / 还没收到画面时，悬浮窗里显示这个而不是黑屏。
     private static func placeholderImage() -> UIImage {
         let size = CGSize(width: 720, height: 1280)
-        let renderer = UIGraphicsImageRenderer(size: size)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
         return renderer.image { ctx in
             UIColor(red: 0.08, green: 0.09, blue: 0.12, alpha: 1).setFill()
             ctx.fill(CGRect(origin: .zero, size: size))
@@ -265,7 +309,12 @@ enum OverlayRenderer {
     static func render(frame: UIImage, items: [OCRItem],
                        translations: [String: String]) -> UIImage {
         let size = frame.size
-        let renderer = UIGraphicsImageRenderer(size: size)
+        // 固定 1 倍缩放：默认按屏幕 3 倍生成会让帧变成 2160 宽、单帧约 40MB，
+        // 像素缓冲入队失败被吞掉后预览/悬浮窗全黑（build 9 真机实测）。
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
         return renderer.image { ctx in
             frame.draw(in: CGRect(origin: .zero, size: size))
             for item in items {

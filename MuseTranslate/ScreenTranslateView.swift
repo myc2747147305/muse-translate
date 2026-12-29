@@ -14,8 +14,12 @@ struct ScreenTranslateView: View {
     @State private var lastTimestamp: TimeInterval = 0
     private let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
     @State private var lastSeenSequence: UInt64 = 0
-    @State private var latestItems: [OCRItem] = []
+@State private var latestItems: [OCRItem] = []
     @State private var latestFrameData: Data?
+    /// 合成后的预览图（直接用 SwiftUI 显示，不经过 PiP 画面层，
+    /// 这样预览有图而悬浮窗黑 = 画面层问题；预览也黑 = 解码/合成问题）。
+    @State private var previewImage: UIImage?
+    @State private var renderDiagnosticText = "渲染诊断：还没收到帧。"
 
     private var diagnosticsText: String {
         // 本机回环是主通道；App Group 只作回退，一并报出来方便定位。
@@ -34,6 +38,12 @@ struct ScreenTranslateView: View {
                 Text(pip.statusText)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+                Text(renderDiagnosticText)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Text(pip.frameDiagnosticText)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
 
                 Text("第一步：开始读屏").font(.title3.bold())
                 BroadcastPickerView()
@@ -42,11 +52,36 @@ struct ScreenTranslateView: View {
                     .foregroundStyle(.secondary)
 
                 Text("第二步：打开悬浮窗").font(.title3.bold())
-                // PiP 的画面层需要挂在界面上（小尺寸预览）
-                PiPLayerHost(layer: pip.displayLayer)
-                    .frame(width: 180, height: 320)
-                    .background(Color.black)
-                    .cornerRadius(12)
+                // 左：合成预览图（SwiftUI 直接显示）；右：PiP 画面层本体。
+                // 两边对照能一眼分清是解码/合成坏了还是画面层坏了。
+                HStack(alignment: .top, spacing: 16) {
+                    VStack(spacing: 6) {
+                        if let previewImage {
+                            Image(uiImage: previewImage)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 180, height: 320)
+                                .background(Color.black)
+                                .cornerRadius(12)
+                        } else {
+                            RoundedRectangle(cornerRadius: 12)
+                                .fill(Color.black)
+                                .frame(width: 180, height: 320)
+                                .overlay {
+                                    Text("还没收到画面")
+                                        .foregroundStyle(.white)
+                                }
+                        }
+                        Text("预览图").font(.footnote).foregroundStyle(.secondary)
+                    }
+                    VStack(spacing: 6) {
+                        PiPLayerHost(layer: pip.displayLayer)
+                            .frame(width: 90, height: 160)
+                            .background(Color.black)
+                            .cornerRadius(8)
+                        Text("悬浮窗画面层").font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
 
                 HStack(spacing: 12) {
                     Button {
@@ -147,11 +182,27 @@ struct ScreenTranslateView: View {
 
     private func renderLatestFrame(items: [OCRItem]? = nil) {
         guard let data = latestFrameData ?? frameHub.latestFrameData
-                ?? SharedStore.readFrameData(),
-              let frame = UIImage(data: data) else { return }
+                ?? SharedStore.readFrameData() else {
+            renderDiagnosticText = "渲染诊断：没有帧数据。"
+            return
+        }
+        let kb = Double(data.count) / 1024
+        guard let frame = UIImage(data: data) else {
+            // JPEG 正常应以 FF D8 开头；把前几字节报出来方便定位包解析问题。
+            let head = data.prefix(4).map { String(format: "%02X", $0) }.joined(separator: " ")
+            renderDiagnosticText = String(
+                format: "渲染诊断：帧 %.0f KB 但解码失败（开头字节 %@，正常应为 FF D8）。", kb, head)
+            return
+        }
         let ocrItems = items ?? latestItems
         let composed = OverlayRenderer.render(frame: frame, items: ocrItems,
                                               translations: translations)
+        previewImage = composed
+        let cw = composed.cgImage?.width ?? 0
+        let ch = composed.cgImage?.height ?? 0
+        renderDiagnosticText = String(
+            format: "渲染诊断：帧 %.0f KB · 解码成功 · 原图 %d×%d · 合成图 %d×%d。",
+            kb, Int(frame.size.width), Int(frame.size.height), cw, ch)
         pip.enqueue(image: composed)
     }
 }
