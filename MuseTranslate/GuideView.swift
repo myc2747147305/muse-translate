@@ -49,9 +49,11 @@ final class GuideService: ObservableObject {
 
     private func tick(base: URL, token: String, session: String,
                       onFrame: @escaping (UIImage, GuideInstruction?) -> Void) async {
-        // 1) 取广播扩展写入的最新一帧
-        guard let snapshot = SharedStore.readSnapshot(),
-              let frameData = SharedStore.readFrameData(),
+        // 1) 取最新一帧：本机回环主通道优先，App Group 文件回退。
+        let hubSnapshot = await MainActor.run { FrameHub.shared.latestSnapshot }
+        let hubFrame = await MainActor.run { FrameHub.shared.latestFrameData }
+        guard let snapshot = hubSnapshot ?? SharedStore.readSnapshot(),
+              let frameData = hubFrame ?? SharedStore.readFrameData(),
               let frame = UIImage(data: frameData) else {
             await MainActor.run { status = "还没收到屏幕画面：请先点广播按钮开始读屏。" }
             return
@@ -182,9 +184,9 @@ enum GuideRenderer {
 }
 
 struct GuideView: View {
-    // 与屏幕翻译共用同一个 PiP 单例，切 tab 不释放悬浮窗；
-    // SharedStore 同样走运行时解析的共享容器，不受免费签名改写 App Group 影响。
+    // 与屏幕翻译共用同一个 PiP 单例和本机回环帧通道，切 tab 不释放悬浮窗。
     @ObservedObject private var pip = PiPManager.shared
+    @ObservedObject private var frameHub = FrameHub.shared
     @StateObject private var guide = GuideService()
     @AppStorage("guideServerURL") private var serverURL = ""
     @AppStorage("guideToken") private var token = ""
@@ -197,7 +199,7 @@ struct GuideView: View {
                 Text("开启后，缪斯能实时看到你的屏幕，在悬浮窗里用红圈和箭头指出该点哪里，并用中文语音告诉你。")
                     .foregroundStyle(.secondary)
                 Text(guide.status).font(.title3.bold())
-                Text("诊断：\(SharedConfig.sharedChannelStatusText) · \(pip.statusText)")
+                Text("诊断：\(frameHub.statusText) · \(pip.statusText)")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
@@ -257,6 +259,7 @@ struct GuideView: View {
             .padding()
         }
         .onAppear {
+            FrameHub.shared.start()
             pip.prepare()
             try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
             try? AVAudioSession.sharedInstance().setActive(true)

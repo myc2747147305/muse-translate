@@ -6,6 +6,7 @@ struct MuseTranslateApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .onAppear { FrameHub.shared.start() }
         }
         .modelContainer(for: TranslationRecord.self)
     }

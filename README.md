@@ -18,7 +18,7 @@
 ```
 MuseTranslate/        主 App（SwiftUI）
 BroadcastExtension/   广播上传扩展（读屏 + OCR）
-Shared/               App 与扩展共享（App Group 文件传递帧与 OCR 结果）
+Shared/               App 与扩展共享（回环帧协议 + App Group 回退）
 project.yml           XcodeGen 工程定义（生成 .xcodeproj）
 .github/workflows/    GitHub Actions：macos runner 编译未签名 IPA
 ```
@@ -27,7 +27,7 @@ project.yml           XcodeGen 工程定义（生成 .xcodeproj）
 - 扩展 Bundle ID：`com.muse.translate.broadcast`
 - App Group（工程声明值）：`group.com.muse.translate`
 - 最低系统：iOS 18.0（Translation framework 需要）
-- 当前版本：1.1（build 3）
+- 当前版本：1.2（build 4）
 
 ### 免费签名的 App Group 改写（1.1 修复）
 
@@ -41,6 +41,21 @@ Info.plist 的 `ALTAppGroups`；bundle ID 也可能被同样改写。1.0 版代�
 （兼容数组/字符串），再试原始 group，选第一个能拿到容器 URL 的候选；
 广播扩展 bundle ID 由当前 bundle ID 推导（`X` → `X.broadcast`）。
 界面只显示「共享通道正常/异常」，不显示实际 group 标识。
+
+### 本机回环传输（1.2 修复）
+
+1.1 真机复测：PiP 悬浮窗能出现但全黑，诊断仍是「共享通道异常 ·
+还没收到画面」——iloader 免费签名后 App Group 容器实际不可用，
+运行时解析 ALTAppGroups 也救不回来。1.2 起改掉对 App Group 的依赖：
+主 App 启动时在 `127.0.0.1:18765` 起 NWListener（只绑回环地址），
+广播扩展作为客户端把降采样 JPEG 帧 + OCR 结果以长度前缀包发过来
+（协议见 `Shared/SharedModels.swift` 的 `FrameTransport`，
+服务端见 `MuseTranslate/FrameHub.swift`）。发送中丢弃新帧不堆积，
+断开自动重连；App Group 文件仅保留为可选回退。
+屏幕翻译与屏幕指引共用同一帧来源。诊断文字区分
+「等待广播连接 / 已连接等待画面 / 已收到画面 时间 · OCR 条数」。
+主 App Info.plist 带中文 `NSLocalNetworkUsageDescription`，
+启动后前台自连一次触发可能的本地网络授权弹窗。
 
 ## 编译
 

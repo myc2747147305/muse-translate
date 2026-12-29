@@ -113,3 +113,76 @@ public enum SharedStore {
         return try? Data(contentsOf: url)
     }
 }
+
+/// 本机回环帧传输协议（主 App 监听、广播扩展发送），两端共用。
+/// 包格式：[4B 大端总长][1B 类型][4B 大端 JSON 长][JSON][JPEG]
+public enum FrameTransport {
+    public static let port: UInt16 = 18765
+
+    public enum Kind: UInt8 {
+        case ping = 0
+        case frame = 1
+    }
+
+    public struct Decoded {
+        public var kind: Kind
+        public var snapshot: OCRSnapshot?
+        public var jpeg: Data?
+    }
+
+    public static func pingPacket() -> Data {
+        encode(kind: .ping, snapshot: nil, jpeg: nil)
+    }
+
+    public static func framePacket(snapshot: OCRSnapshot, jpeg: Data) -> Data? {
+        guard let json = try? JSONEncoder().encode(snapshot) else { return nil }
+        return encode(kind: .frame, json: json, jpeg: jpeg)
+    }
+
+    private static func encode(kind: Kind, snapshot: OCRSnapshot?, jpeg: Data?) -> Data {
+        let json = snapshot.flatMap { try? JSONEncoder().encode($0) } ?? Data()
+        return encode(kind: kind, json: json, jpeg: jpeg)
+    }
+
+    private static func encode(kind: Kind, json: Data, jpeg: Data?) -> Data {
+        var payload = Data()
+        payload.append(kind.rawValue)
+        appendUInt32BE(UInt32(json.count), to: &payload)
+        payload.append(json)
+        if let jpeg { payload.append(jpeg) }
+        var packet = Data()
+        appendUInt32BE(UInt32(payload.count), to: &packet)
+        packet.append(payload)
+        return packet
+    }
+
+    /// packet 不含最外层 4B 总长。
+    public static func decode(_ packet: Data) -> Decoded? {
+        guard packet.count >= 5, let kind = Kind(rawValue: packet[packet.startIndex]) else {
+            return nil
+        }
+        let jsonLength = Int(readUInt32BE(packet, at: 1))
+        guard jsonLength >= 0, packet.count >= 5 + jsonLength else { return nil }
+        let jsonStart = packet.startIndex + 5
+        let json = packet.subdata(in: jsonStart..<(jsonStart + jsonLength))
+        let jpeg = packet.count > 5 + jsonLength
+            ? packet.subdata(in: (jsonStart + jsonLength)..<packet.endIndex)
+            : nil
+        let snapshot = json.isEmpty ? nil : try? JSONDecoder().decode(OCRSnapshot.self, from: json)
+        return Decoded(kind: kind, snapshot: snapshot, jpeg: jpeg)
+    }
+
+    public static func readUInt32BE(_ data: Data, at offset: Int) -> UInt32 {
+        let base = data.startIndex + offset
+        guard data.count >= offset + 4 else { return 0 }
+        return (UInt32(data[base]) << 24) | (UInt32(data[base + 1]) << 16)
+            | (UInt32(data[base + 2]) << 8) | UInt32(data[base + 3])
+    }
+
+    private static func appendUInt32BE(_ value: UInt32, to data: inout Data) {
+        data.append(UInt8((value >> 24) & 0xFF))
+        data.append(UInt8((value >> 16) & 0xFF))
+        data.append(UInt8((value >> 8) & 0xFF))
+        data.append(UInt8(value & 0xFF))
+    }
+}

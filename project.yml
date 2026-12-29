@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.1"
-    CURRENT_PROJECT_VERSION: "3"
+    MARKETING_VERSION: "1.2"
+    CURRENT_PROJECT_VERSION: "4"
     TARGETED_DEVICE_FAMILY: "1"
 targets:
   MuseTranslate:
@@ -26,6 +26,9 @@ targets:
           UIApplicationSupportsMultipleScenes: false
         NSMicrophoneUsageDescription: 缪斯翻译需要用麦克风听你说中文，再翻译成英文。
         NSSpeechRecognitionUsageDescription: 缪斯翻译需要把你说的中文识别成文字。
+        NSLocalNetworkUsageDescription: 缪斯翻译只在本机内接收屏幕画面用于翻译，画面不会发到外部网络。
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
         UIBackgroundModes:
           - audio
         UISupportedInterfaceOrientations:

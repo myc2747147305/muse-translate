@@ -6,27 +6,19 @@ import AVFoundation
 struct ScreenTranslateView: View {
     // 单例保活：切 tab / 切 App 时悬浮窗不被释放。
     @ObservedObject private var pip = PiPManager.shared
+    @ObservedObject private var frameHub = FrameHub.shared
     @State private var translations: [String: String] = [:]
     @State private var pendingTexts: [String] = []
     @State private var config: TranslationSession.Configuration?
     @State private var lastTimestamp: TimeInterval = 0
-    // 诊断信息：下一次真机测试一眼定位卡在哪一环。
-    @State private var sharedChannelOK: Bool = SharedConfig.isSharedContainerAvailable
-    @State private var lastFrameDate: Date?
-    @State private var lastItemCount: Int = 0
     private let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+    @State private var lastSeenSequence: UInt64 = 0
+    @State private var latestItems: [OCRItem] = []
+    @State private var latestFrameData: Data?
 
     private var diagnosticsText: String {
-        let channel = sharedChannelOK ? "共享通道正常" : "共享通道异常"
-        let frame: String
-        if let lastFrameDate {
-            let formatter = DateFormatter()
-            formatter.dateFormat = "HH:mm:ss"
-            frame = "最近画面 \(formatter.string(from: lastFrameDate))，识别到 \(lastItemCount) 块文字"
-        } else {
-            frame = "还没收到画面"
-        }
-        return "诊断：\(channel) · \(frame)"
+        // 本机回环是主通道；App Group 只作回退，一并报出来方便定位。
+        "诊断：\(frameHub.statusText) · \(SharedConfig.sharedChannelStatusText)（回退）"
     }
 
     var body: some View {
@@ -37,7 +29,7 @@ struct ScreenTranslateView: View {
                     .foregroundStyle(.secondary)
                 Text(diagnosticsText)
                     .font(.footnote)
-                    .foregroundStyle(sharedChannelOK ? Color.secondary : Color.red)
+                    .foregroundStyle(frameHub.lastFrameDate == nil ? Color.red : Color.secondary)
                 Text(pip.statusText)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -79,12 +71,13 @@ struct ScreenTranslateView: View {
             .padding()
         }
         .onAppear {
+            FrameHub.shared.start()
             pip.prepare()
             // 后台音频模式保活：PiP 悬浮期间 App 需要继续处理帧
             try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
             try? AVAudioSession.sharedInstance().setActive(true)
         }
-        .onReceive(timer) { _ in pollSharedStore() }
+        .onReceive(timer) { _ in pollFrames() }
         .translationTask(config) { session in
             let texts = pendingTexts
             guard !texts.isEmpty else { return }
@@ -102,12 +95,30 @@ struct ScreenTranslateView: View {
         }
     }
 
-    private func pollSharedStore() {
-        sharedChannelOK = SharedConfig.isSharedContainerAvailable
-        guard let snapshot = SharedStore.readSnapshot() else { return }
-        lastFrameDate = Date(timeIntervalSince1970: snapshot.timestamp)
-        lastItemCount = snapshot.items.count
-        guard snapshot.timestamp > lastTimestamp else { return }
+    private func pollFrames() {
+        // 主通道：本机回环收到的最新帧。
+        if frameHub.frameSequence != lastSeenSequence,
+           let snapshot = frameHub.latestSnapshot,
+           let frameData = frameHub.latestFrameData {
+            lastSeenSequence = frameHub.frameSequence
+            latestItems = snapshot.items
+            latestFrameData = frameData
+            process(snapshot: snapshot)
+            return
+        }
+        // 回退：App Group 文件（免费签名下通常不可用）。
+        guard let snapshot = SharedStore.readSnapshot(),
+              snapshot.timestamp > lastTimestamp else { return }
+        latestItems = snapshot.items
+        latestFrameData = SharedStore.readFrameData()
+        process(snapshot: snapshot)
+    }
+
+    private func process(snapshot: OCRSnapshot) {
+        guard snapshot.timestamp > lastTimestamp else {
+            renderLatestFrame(items: snapshot.items)
+            return
+        }
         lastTimestamp = snapshot.timestamp
 
         let untranslated = snapshot.items.map(\.text).filter { translations[$0] == nil }
@@ -125,9 +136,10 @@ struct ScreenTranslateView: View {
     }
 
     private func renderLatestFrame(items: [OCRItem]? = nil) {
-        guard let data = SharedStore.readFrameData(),
+        guard let data = latestFrameData ?? frameHub.latestFrameData
+                ?? SharedStore.readFrameData(),
               let frame = UIImage(data: data) else { return }
-        let ocrItems = items ?? SharedStore.readSnapshot()?.items ?? []
+        let ocrItems = items ?? latestItems
         let composed = OverlayRenderer.render(frame: frame, items: ocrItems,
                                               translations: translations)
         pip.enqueue(image: composed)

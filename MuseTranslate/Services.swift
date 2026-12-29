@@ -1,6 +1,7 @@
 import Foundation
 import Speech
 import AVFoundation
+import UIKit
 
 // MARK: - 中文语音识别
 
@@ -67,55 +68,101 @@ final class SpeechService: ObservableObject {
 // 给用户长按侧边键唤醒 Siri 的时间；「慢速」仍立即朗读，供自己跟读。
 // 注意：同机扬声器播放再被同机麦克风拾取，有回声消除影响，Siri 不保证能识别。
 
-final class SpeakerService: ObservableObject {
+final class SpeakerService: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     /// 延迟朗读倒计时剩余秒数；nil 表示没有在倒计时。
     @Published private(set) var countdownSeconds: Int?
+    @Published private(set) var isSpeaking = false
+    @Published private(set) var statusText = ""
 
     private let synthesizer = AVSpeechSynthesizer()
     private var countdownWorkItems: [DispatchWorkItem] = []
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var generation = 0
+    private var pendingText: String?
+    private var speakRetryCount = 0
+
+    override init() {
+        super.init()
+        synthesizer.delegate = self
+        // Siri 唤醒会打断本 App 的音频会话。只记录/恢复，绝不因此取消倒计时。
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleAudioInterruption(_:)),
+            name: AVAudioSession.interruptionNotification, object: nil)
+    }
+
+    deinit { NotificationCenter.default.removeObserver(self) }
 
     /// 延迟朗读英文：先倒计时，留出唤醒 Siri 的时间，到点才开口。
+    /// 长按侧边键会让 App resign active 甚至进后台，所以全程用
+    /// beginBackgroundTask 保活，倒计时跑在全局队列，不依赖界面 runloop。
     func speakEnglishDelayed(_ text: String, delaySeconds: Int = 3) {
-        cancelCountdown()
+        cancelCountdown(updateStatus: false)
         synthesizer.stopSpeaking(at: .immediate)
+        generation += 1
+        let gen = generation
+        pendingText = text
+        speakRetryCount = 0
+        isSpeaking = false
         countdownSeconds = delaySeconds
+        statusText = "\(delaySeconds) 秒后朗读，现在长按侧边键唤醒 Siri"
+        beginBackgroundTaskIfNeeded()
         for elapsed in 1..<delaySeconds {
             let item = DispatchWorkItem { [weak self] in
-                self?.countdownSeconds = delaySeconds - elapsed
+                DispatchQueue.main.async {
+                    guard let self, self.generation == gen, self.countdownSeconds != nil else { return }
+                    self.countdownSeconds = delaySeconds - elapsed
+                    self.statusText = "\(delaySeconds - elapsed) 秒后朗读，现在长按侧边键唤醒 Siri"
+                }
             }
             countdownWorkItems.append(item)
-            DispatchQueue.main.asyncAfter(deadline: .now() + Double(elapsed), execute: item)
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                deadline: .now() + Double(elapsed), execute: item)
         }
         let speakItem = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.countdownSeconds = nil
-            self.countdownWorkItems.removeAll()
-            self.speakEnglishNow(text, slow: false)
+            DispatchQueue.main.async {
+                guard let self, self.generation == gen else { return }
+                self.countdownSeconds = nil
+                self.countdownWorkItems.removeAll()
+                self.speakEnglishNow(text, slow: false, generation: gen)
+            }
         }
         countdownWorkItems.append(speakItem)
-        DispatchQueue.main.asyncAfter(deadline: .now() + Double(delaySeconds), execute: speakItem)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(
+            deadline: .now() + Double(delaySeconds), execute: speakItem)
     }
 
-    /// 取消倒计时（也停掉正在朗读的声音）。
+    /// 取消倒计时（也停掉正在朗读的声音）。只有用户再点按钮才走这里。
     func cancelDelayedSpeech() {
-        cancelCountdown()
+        generation += 1
+        pendingText = nil
+        cancelCountdown(updateStatus: false)
         synthesizer.stopSpeaking(at: .immediate)
+        isSpeaking = false
+        statusText = "已取消朗读"
+        endBackgroundTask()
     }
 
-    private func cancelCountdown() {
+    private func cancelCountdown(updateStatus: Bool) {
         countdownWorkItems.forEach { $0.cancel() }
         countdownWorkItems.removeAll()
         countdownSeconds = nil
+        if updateStatus { statusText = "" }
     }
 
     /// 立即朗读英文（慢速跟读用；也会取消未到点的延迟朗读）。
     func speakEnglish(_ text: String, slow: Bool = false) {
-        cancelCountdown()
-        speakEnglishNow(text, slow: slow)
+        generation += 1
+        pendingText = text
+        speakRetryCount = 0
+        cancelCountdown(updateStatus: false)
+        beginBackgroundTaskIfNeeded()
+        speakEnglishNow(text, slow: slow, generation: generation)
     }
 
-    private func speakEnglishNow(_ text: String, slow: Bool) {
-        preparePlaybackSession()
+    private func speakEnglishNow(_ text: String, slow: Bool, generation gen: Int) {
+        // 到点时 Siri 可能已占用音频会话，必须重新激活播放会话再开口；
+        // 激活失败或开口后没在说话，就稍等重试，避免“按了却不读”。
+        let sessionReady = preparePlaybackSession()
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = Self.bestEnglishVoice()
         utterance.rate = slow ? 0.32 : 0.42
@@ -125,10 +172,22 @@ final class SpeakerService: ObservableObject {
         utterance.postUtteranceDelay = 0.1
         synthesizer.stopSpeaking(at: .immediate)
         synthesizer.speak(utterance)
+        isSpeaking = true
+        statusText = "正在朗读…"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self, self.generation == gen, self.pendingText == text else { return }
+            if !self.synthesizer.isSpeaking && self.speakRetryCount < 2 {
+                self.speakRetryCount += 1
+                self.statusText = sessionReady ? "正在重新朗读…" : "音频被 Siri 占用，正在重试朗读…"
+                self.speakEnglishNow(text, slow: slow, generation: gen)
+            }
+        }
     }
 
     func speakChinese(_ text: String) {
-        cancelCountdown()
+        generation += 1
+        pendingText = nil
+        cancelCountdown(updateStatus: false)
         preparePlaybackSession()
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
@@ -136,17 +195,82 @@ final class SpeakerService: ObservableObject {
         utterance.volume = 1.0
         synthesizer.stopSpeaking(at: .immediate)
         synthesizer.speak(utterance)
+        isSpeaking = true
+        statusText = "正在朗读中文…"
+    }
+
+    @objc private func handleAudioInterruption(_ notification: Notification) {
+        guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            switch type {
+            case .began:
+                // 不取消倒计时；到点 speakEnglishNow 会重新激活会话。
+                if self.countdownSeconds != nil {
+                    self.statusText = "Siri 已唤醒，马上朗读…"
+                }
+            case .ended:
+                if self.isSpeaking { _ = self.preparePlaybackSession() }
+            @unknown default:
+                break
+            }
+        }
+    }
+
+    private func beginBackgroundTaskIfNeeded() {
+        guard backgroundTaskID == .invalid else { return }
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(
+            withName: "MuseTranslateDelayedSpeech") { [weak self] in
+            self?.endBackgroundTask()
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTaskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTaskID)
+        backgroundTaskID = .invalid
+    }
+
+    // MARK: AVSpeechSynthesizerDelegate
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
+                           didFinish utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.isSpeaking = false
+            self.pendingText = nil
+            if self.countdownSeconds == nil { self.statusText = "朗读完成" }
+            self.endBackgroundTask()
+        }
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
+                           didCancel utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.isSpeaking = false
+            // 重试时会先 stopSpeaking 触发 didCancel，此时不要结束保活。
+            if self.pendingText == nil { self.endBackgroundTask() }
+        }
     }
 
     /// 朗读前切回播放会话并尽量走扬声器，避免录音后残留 playAndRecord /
-    /// 听筒路由导致声音太小、Siri 听不清。
-    private func preparePlaybackSession() {
+    /// 听筒路由导致声音太小、Siri 听不清。返回会话是否激活成功。
+    @discardableResult
+    private func preparePlaybackSession() -> Bool {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-        try? session.setActive(true)
-        // overrideOutputAudioPort 主要对 playAndRecord 有效；playback 下
-        // 默认走扬声器，这里调用失败也无妨（耳机连接时仍走耳机）。
-        try? session.overrideOutputAudioPort(.speaker)
+        do {
+            try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+            try session.setActive(true)
+            // overrideOutputAudioPort 主要对 playAndRecord 有效；playback 下
+            // 默认走扬声器，这里调用失败也无妨（耳机连接时仍走耳机）。
+            try? session.overrideOutputAudioPort(.speaker)
+            return true
+        } catch {
+            try? session.overrideOutputAudioPort(.speaker)
+            return false
+        }
     }
 
     /// 优先已安装的 premium / enhanced 美式英文嗓音，发音更自然、Siri 更容易识别；
