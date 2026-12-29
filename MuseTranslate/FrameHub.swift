@@ -128,13 +128,15 @@ final class FrameHub: ObservableObject {
         connection.start(queue: queue)
     }
 
-    private func receiveLoop(_ connection: NWConnection, buffer: inout Data) {
+    private func receiveLoop(_ connection: NWConnection, id: ObjectIdentifier) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) {
             [weak self] data, _, isComplete, error in
             guard let self else { return }
             if let data, !data.isEmpty {
+                var buffer = self.buffers[id] ?? Data()
                 buffer.append(data)
                 self.drainPackets(&buffer)
+                self.buffers[id] = buffer
             }
             if isComplete || error != nil {
                 connection.cancel()
