@@ -27,6 +27,13 @@ final class PiPManager: NSObject, ObservableObject,
     @Published private(set) var statusText: String = "悬浮窗还没打开。"
     /// 渲染诊断：最后一帧送入画面层的结果，界面直接显示方便真机定位黑屏。
     @Published private(set) var frameDiagnosticText: String = "画面层还没收到帧。"
+    /// 当前占用悬浮窗的功能。翻译和指引共用一个悬浮窗，同一时间
+    /// 只能一个往里塞帧；另一个的帧直接丢弃，避免两边打架黑屏。
+    enum Source: String {
+        case translate = "屏幕翻译"
+        case guide = "屏幕指引"
+    }
+    @Published private(set) var activeSource: Source?
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private var enqueuedFrameCount = 0
 
@@ -84,6 +91,27 @@ final class PiPManager: NSObject, ObservableObject,
         }
     }
 
+    /// 占用悬浮窗：切换功能时清空画面层旧帧并立刻喂占位图，
+    /// 不让上一功能的最后一帧（或黑屏）留在窗里。
+    func claim(_ source: Source) {
+        prepare()
+        guard activeSource != source else { return }
+        activeSource = source
+        displayLayer.flush()
+        hasRealFrame = false
+        enqueuePlaceholder(for: source)
+        statusText = "悬浮窗已切换到「\(source.rawValue)」，等待画面…"
+    }
+
+    func release(_ source: Source) {
+        if activeSource == source { activeSource = nil }
+    }
+
+    func start(for source: Source) {
+        claim(source)
+        start()
+    }
+
     func start() {
         prepare()
         guard let controller else {
@@ -110,14 +138,25 @@ final class PiPManager: NSObject, ObservableObject,
         }
     }
 
-    /// 把一帧合成图送进 PiP（真实屏幕画面）。
-    func enqueue(image: UIImage) {
+    /// 把一帧合成图送进 PiP。带来源校验：当前占用者不是自己时丢弃，
+    /// 切 tab 后翻译页的定时器还在跑也不会抢指引的悬浮窗（反之亦然）。
+    func enqueue(image: UIImage, from source: Source) {
+        if activeSource == nil { claim(source) }
+        guard activeSource == source else { return }
         hasRealFrame = true
         enqueueFrame(image: image)
     }
 
-    private func enqueuePlaceholder() {
-        enqueueFrame(image: Self.placeholderImage())
+    /// 显示等待占位图（广播没开始/画面停了时用，避免黑屏）。
+    func showPlaceholder(for source: Source) {
+        if activeSource == nil { claim(source) }
+        guard activeSource == source else { return }
+        hasRealFrame = false
+        enqueuePlaceholder(for: source)
+    }
+
+    private func enqueuePlaceholder(for source: Source? = nil) {
+        enqueueFrame(image: Self.placeholderImage(source: source))
     }
 
     private func enqueueFrame(image: UIImage) {
@@ -215,7 +254,7 @@ final class PiPManager: NSObject, ObservableObject,
     }
 
     /// 中文占位图：广播还没开始 / 还没收到画面时，悬浮窗里显示这个而不是黑屏。
-    private static func placeholderImage() -> UIImage {
+    private static func placeholderImage(source: Source? = nil) -> UIImage {
         let size = CGSize(width: 720, height: 1280)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
@@ -234,7 +273,14 @@ final class PiPManager: NSObject, ObservableObject,
             title.draw(at: CGPoint(x: (size.width - titleSize.width) / 2, y: 420),
                        withAttributes: titleAttrs)
 
-            let body = "正在等待屏幕画面…\n先点广播按钮开始读屏" as NSString
+            let bodyText: String
+            switch source {
+            case .guide:
+                bodyText = "屏幕指引等待画面…\n先开始广播，或用自测模式"
+            case .translate, .none:
+                bodyText = "正在等待屏幕画面…\n先点广播按钮开始读屏"
+            }
+            let body = bodyText as NSString
             let bodyStyle = NSMutableParagraphStyle()
             bodyStyle.alignment = .center
             bodyStyle.lineSpacing = 16
@@ -339,6 +385,76 @@ enum OverlayRenderer {
                 let textRect = CGRect(x: padded.minX + 3, y: padded.minY + 1,
                                       width: maxWidth - 6, height: padded.height + fontSize)
                 text.draw(in: textRect, withAttributes: attrs)
+            }
+        }
+    }
+}
+
+
+/// 译文面板模式（build 11，默认）：悬浮窗只显示译文列表、纯色底，
+/// 不回放整屏截图，从根本上消除「悬浮窗拍到自己」的无限套娃。
+/// 代价是译文不再盖在英文原位置，靠中英对照列表对应。
+/// 720×960（3:4）比手机长屏比例更宽，悬浮窗里字更大、
+/// 系统捏合缩放的可用档位更实用。
+enum PanelRenderer {
+    static func render(items: [OCRItem], translations: [String: String]) -> UIImage {
+        let size = CGSize(width: 720, height: 960)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        // 按屏幕从上到下排序（Vision 坐标原点左下，y 大在上），去重。
+        var seen = Set<String>()
+        let ordered = items
+            .sorted { ($0.boxY + $0.boxH) > ($1.boxY + $1.boxH) }
+            .filter { seen.insert($0.text).inserted }
+        let pairs: [(en: String, zh: String?)] = ordered.prefix(8).map {
+            ($0.text, translations[$0.text])
+        }
+        return renderer.image { ctx in
+            UIColor(red: 0.07, green: 0.08, blue: 0.11, alpha: 1).setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            let title = "缪斯翻译" as NSString
+            title.draw(at: CGPoint(x: 36, y: 30), withAttributes: [
+                .font: UIFont.systemFont(ofSize: 44, weight: .bold),
+                .foregroundColor: UIColor.white
+            ])
+            var y: CGFloat = 116
+            if pairs.isEmpty {
+                let hint = "正在识别屏幕文字…\n把英文页面停住几秒" as NSString
+                hint.draw(in: CGRect(x: 36, y: y, width: size.width - 72, height: 220),
+                          withAttributes: [
+                            .font: UIFont.systemFont(ofSize: 40, weight: .medium),
+                            .foregroundColor: UIColor(white: 0.85, alpha: 1)
+                          ])
+                return
+            }
+            for pair in pairs {
+                if y > size.height - 130 { break }
+                let zh = (pair.zh?.isEmpty == false ? pair.zh! : "翻译中…") as NSString
+                let zhAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 46, weight: .bold),
+                    .foregroundColor: UIColor.white
+                ]
+                let zhRect = zh.boundingRect(
+                    with: CGSize(width: size.width - 72, height: 150),
+                    options: [.usesLineFragmentOrigin], attributes: zhAttrs, context: nil)
+                zh.draw(in: CGRect(x: 36, y: y, width: size.width - 72,
+                                   height: min(zhRect.height, 150)),
+                        withAttributes: zhAttrs)
+                y += min(zhRect.height, 150) + 6
+                let en = pair.en as NSString
+                let enAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 30),
+                    .foregroundColor: UIColor(white: 0.62, alpha: 1)
+                ]
+                let enRect = en.boundingRect(
+                    with: CGSize(width: size.width - 72, height: 80),
+                    options: [.usesLineFragmentOrigin], attributes: enAttrs, context: nil)
+                en.draw(in: CGRect(x: 36, y: y, width: size.width - 72,
+                                   height: min(enRect.height, 80)),
+                        withAttributes: enAttrs)
+                y += min(enRect.height, 80) + 30
             }
         }
     }

@@ -6,7 +6,6 @@ import AVFoundation
 struct ScreenTranslateView: View {
     // 单例保活：切 tab / 切 App 时悬浮窗不被释放。
     @ObservedObject private var pip = PiPManager.shared
-    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var frameHub = FrameHub.shared
     @State private var translations: [String: String] = [:]
     @State private var pendingTexts: [String] = []
@@ -20,6 +19,9 @@ struct ScreenTranslateView: View {
     /// 这样预览有图而悬浮窗黑 = 画面层问题；预览也黑 = 解码/合成问题）。
     @State private var previewImage: UIImage?
     @State private var renderDiagnosticText = "渲染诊断：还没收到帧。"
+    /// 悬浮窗显示模式：panel=译文面板（默认，不套娃）；
+    /// screenshot=截图对照（译文盖原文位置，但悬浮窗会被广播拍到、套娃）。
+    @AppStorage("translateDisplayMode") private var displayMode = "panel"
 
     private var diagnosticsText: String {
         // 本机回环是主通道；App Group 只作回退，一并报出来方便定位。
@@ -32,6 +34,16 @@ struct ScreenTranslateView: View {
                 Text("屏幕实时翻译").font(.title.bold())
                 Text("先点下面的广播按钮开始读屏，再开悬浮窗，然后切到别的 App，译文会浮在上面。")
                     .foregroundStyle(.secondary)
+                Picker("悬浮窗显示模式", selection: $displayMode) {
+                    Text("译文面板（不套娃）").tag("panel")
+                    Text("截图对照（译文盖原文）").tag("screenshot")
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: displayMode) { _, _ in renderLatestFrame() }
+                Text(displayMode == "panel"
+                     ? "译文面板：悬浮窗只显示中文译文列表，不回放截图，所以不会出现悬浮窗套悬浮窗。译文按屏幕从上到下排，下面小字是英文原文。"
+                     : "截图对照：译文盖在英文原位置，但广播会拍到悬浮窗本身，画面里会出现小窗套小窗。想清爽就切回译文面板。")
+                    .font(.footnote).foregroundStyle(.secondary)
                 Text(diagnosticsText)
                     .font(.footnote)
                     .foregroundStyle(frameHub.lastFrameDate == nil ? Color.red : Color.secondary)
@@ -75,18 +87,18 @@ struct ScreenTranslateView: View {
                         Text("预览图").font(.footnote).foregroundStyle(.secondary)
                     }
                     VStack(spacing: 6) {
-                        PiPLayerHost(layer: pip.displayLayer)
-                            .frame(width: 90, height: 160)
-                            .background(Color.black)
-                            .cornerRadius(8)
-                        Text("悬浮窗画面层").font(.footnote).foregroundStyle(.secondary)
+                        Text("悬浮窗画面层在屏幕右下角小窗，翻译和指引共用同一个，不再互相抢。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                            .frame(width: 130)
                     }
                 }
 
                 HStack(spacing: 12) {
                     Button {
-                        // 状态由 PiPManager 的真实回调决定，界面不预先声称已打开。
-                        pip.start()
+                        // 开翻译悬浮窗前先停指引，避免两边抢同一个窗。
+                        GuideService.shared.stop()
+                        pip.start(for: .translate)
+                        renderLatestFrame()
                     } label: {
                         Label("打开悬浮窗", systemImage: "pip.enter")
                             .frame(maxWidth: .infinity, minHeight: 56)
@@ -101,6 +113,8 @@ struct ScreenTranslateView: View {
                     .buttonStyle(.bordered)
                 }
 
+                Text("小技巧：悬浮窗可以拖动换位置，双指捏合可以放大缩小（苹果系统控制大小，不能像安卓那样任意拉边框）。滑到屏幕边缘可以藏起来。")
+                    .font(.footnote).foregroundStyle(.secondary)
                 Text("说明：银行类 App 和部分视频 App 会把屏幕藏起来不让读，这是苹果的限制，任何翻译软件都一样。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
@@ -114,10 +128,6 @@ struct ScreenTranslateView: View {
             try? AVAudioSession.sharedInstance().setActive(true)
         }
         .onReceive(timer) { _ in pollFrames() }
-        .onChange(of: scenePhase) { _, phase in
-            // 切回 App 就自动关悬浮窗，不让它一直飘着；想再开手动点。
-            if phase == .active { pip.stop() }
-        }
         .translationTask(config) { session in
             let texts = pendingTexts
             guard !texts.isEmpty else { return }
@@ -195,15 +205,17 @@ struct ScreenTranslateView: View {
             return
         }
         let ocrItems = items ?? latestItems
-        let composed = OverlayRenderer.render(frame: frame, items: ocrItems,
-                                              translations: translations)
+        let composed = displayMode == "panel"
+            ? PanelRenderer.render(items: ocrItems, translations: translations)
+            : OverlayRenderer.render(frame: frame, items: ocrItems,
+                                     translations: translations)
         previewImage = composed
         let cw = composed.cgImage?.width ?? 0
         let ch = composed.cgImage?.height ?? 0
         renderDiagnosticText = String(
             format: "渲染诊断：帧 %.0f KB · 解码成功 · 原图 %d×%d · 合成图 %d×%d。",
             kb, Int(frame.size.width), Int(frame.size.height), cw, ch)
-        pip.enqueue(image: composed)
+        pip.enqueue(image: composed, from: .translate)
     }
 }
 
