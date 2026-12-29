@@ -27,7 +27,7 @@ project.yml           XcodeGen 工程定义（生成 .xcodeproj）
 - 扩展 Bundle ID：`com.muse.translate.broadcast`
 - App Group（工程声明值）：`group.com.muse.translate`
 - 最低系统：iOS 18.0（Translation framework 需要）
-- 当前版本：1.2（build 5）
+- 当前版本：1.2（build 6）
 
 ### 免费签名的 App Group 改写（1.1 修复）
 
@@ -130,3 +130,14 @@ open MuseTranslate.xcodeproj
 隐私：仅指引开启期间发送画面，点「停止」立即停发；不要在指引时打开敏感页面。
 
 - build 5：悬浮窗改纯手动——禁止切 App 自动弹出和自动重试，只能点「打开悬浮窗」；有「关闭悬浮窗」按钮；停止广播（6 秒无新帧）或切回 App 自动关闭，手动关掉后不会自己再弹。
+
+### 实时搜索（下一版计划，尚未实现）
+
+屏幕指引页计划加「实时搜索」：单点模式点一次识别当前屏幕题目并搜索解析；
+连续模式持续识别，文本变化才触发，最短间隔 5 秒、文本去重，有停止按钮。
+复用回环帧通道的 OCR 结果（需扩展 OCR 语言为中英文），无服务器地址时明确提示、不假装搜索。
+协议（与 /frame、/instruction 同一中转服务器，服务器端尚未搭建）：
+
+- `POST /search`，JSON：`{"session":"...","mode":"once|continuous","text":"OCR全文","items":[{"text":"...","x":0.1,"y":0.2,"w":0.3,"h":0.05}]}`，可选 `Authorization: Bearer <token>`
+- 返回 JSON：`{"answer":"解析文本","x":0.9,"y":0.08,"action":"tap"}`（坐标可选）
+- 解析显示在悬浮窗/页面大字区并可中文语音朗读。
