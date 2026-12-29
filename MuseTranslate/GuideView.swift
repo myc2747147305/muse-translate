@@ -182,7 +182,9 @@ enum GuideRenderer {
 }
 
 struct GuideView: View {
-    @StateObject private var pip = PiPManager()
+    // 与屏幕翻译共用同一个 PiP 单例，切 tab 不释放悬浮窗；
+    // SharedStore 同样走运行时解析的共享容器，不受免费签名改写 App Group 影响。
+    @ObservedObject private var pip = PiPManager.shared
     @StateObject private var guide = GuideService()
     @AppStorage("guideServerURL") private var serverURL = ""
     @AppStorage("guideToken") private var token = ""
@@ -195,6 +197,9 @@ struct GuideView: View {
                 Text("开启后，缪斯能实时看到你的屏幕，在悬浮窗里用红圈和箭头指出该点哪里，并用中文语音告诉你。")
                     .foregroundStyle(.secondary)
                 Text(guide.status).font(.title3.bold())
+                Text("诊断：\(SharedConfig.sharedChannelStatusText) · \(pip.statusText)")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
 
                 Text("第一步：填服务器").font(.title3.bold())
                 TextField("服务器地址，如 https://example.com", text: $serverURL)

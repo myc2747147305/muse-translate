@@ -25,8 +25,22 @@ project.yml           XcodeGen 工程定义（生成 .xcodeproj）
 
 - 主 App Bundle ID：`com.muse.translate`
 - 扩展 Bundle ID：`com.muse.translate.broadcast`
-- App Group：`group.com.muse.translate`
+- App Group（工程声明值）：`group.com.muse.translate`
 - 最低系统：iOS 18.0（Translation framework 需要）
+- 当前版本：1.1（build 2）
+
+### 免费签名的 App Group 改写（1.1 修复）
+
+iloader / AltStore / SideStore 这类免费 Apple ID 签名工具会把 App Group
+改写成带 Team ID 后缀的实际标识，并把实际值写进主 App 与扩展各自
+Info.plist 的 `ALTAppGroups`；bundle ID 也可能被同样改写。1.0 版代码
+硬编码原始 group，真机上主 App 与广播扩展读不到同一共享容器，表现为
+广播能启动（红色标记）但预览全黑、切 App 后没有悬浮窗。
+
+1.1 起 `Shared/SharedModels.swift` 在运行时解析：优先读 `ALTAppGroups`
+（兼容数组/字符串），再试原始 group，选第一个能拿到容器 URL 的候选；
+广播扩展 bundle ID 由当前 bundle ID 推导（`X` → `X.broadcast`）。
+界面只显示「共享通道正常/异常」，不显示实际 group 标识。
 
 ## 编译
 
@@ -46,9 +60,8 @@ open MuseTranslate.xcodeproj
 1. 电脑上装 SideStore / AltServer，或按 SideStore 官网说明在 iPhone 上完成配对
 2. 用免费 Apple ID 登录 SideStore，把 `MuseTranslate-unsigned.ipa` 导入安装
 3. 免费签名有效期 **7 天**，到期前在 SideStore 里点刷新续签（同一 Wi-Fi 下自动刷新）
-4. 免费账号同时最多装 3 个自签 App；App Group 与广播扩展在自签下可用，
-   若 SideStore 提示 App Group 冲突，把 `project.yml` 里的 App Group 改成
-   `group.<你的AppleID前缀>.muse.translate` 后重新编译
+4. 免费账号同时最多装 3 个自签 App。签名工具改写 App Group / bundle ID
+   已由代码在运行时解析（见上），不需要改 `project.yml` 里的声明值。
 
 ## 首次使用
 
@@ -58,7 +71,11 @@ open MuseTranslate.xcodeproj
 
 ## 已知限制
 
-- **未在真机编译验证**：代码按 iOS 18 API 编写，首次 GitHub Actions 编译可能需要修小问题
+- 1.0 已真机验证：说话翻译可用；屏幕翻译因 App Group 改写问题预览全黑、
+  无悬浮窗，1.1 已针对性修复（运行时解析 group、PiP timebase/占位图/
+  delegate 状态、单例保活、诊断行），待真机复测确认。
+- 「屏幕翻译」页有诊断行：共享通道、最近收到画面时间、识别文字数量、
+  悬浮窗真实状态，复测时看这一行即可定位卡在哪一环。
 - 银行类 App、部分视频 App 会隐藏屏幕内容不让读屏，悬浮窗里会是黑的（苹果系统限制）
 - 读屏时系统显示红色录制标记，无法隐藏（苹果规定）
 - PiP 悬浮窗是系统小窗，不是全屏覆盖层；译文盖在小窗里的截图对应位置

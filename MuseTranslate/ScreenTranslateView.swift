@@ -4,19 +4,43 @@ import Translation
 import AVFoundation
 
 struct ScreenTranslateView: View {
-    @StateObject private var pip = PiPManager()
+    // 单例保活：切 tab / 切 App 时悬浮窗不被释放。
+    @ObservedObject private var pip = PiPManager.shared
     @State private var translations: [String: String] = [:]
     @State private var pendingTexts: [String] = []
     @State private var config: TranslationSession.Configuration?
-    @State private var status: String = "先点下面的广播按钮开始读屏，再开悬浮窗，然后切到别的 App，译文会浮在上面。"
     @State private var lastTimestamp: TimeInterval = 0
+    // 诊断信息：下一次真机测试一眼定位卡在哪一环。
+    @State private var sharedChannelOK: Bool = SharedConfig.isSharedContainerAvailable
+    @State private var lastFrameDate: Date?
+    @State private var lastItemCount: Int = 0
     private let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+
+    private var diagnosticsText: String {
+        let channel = sharedChannelOK ? "共享通道正常" : "共享通道异常"
+        let frame: String
+        if let lastFrameDate {
+            let formatter = DateFormatter()
+            formatter.dateFormat = "HH:mm:ss"
+            frame = "最近画面 \(formatter.string(from: lastFrameDate))，识别到 \(lastItemCount) 块文字"
+        } else {
+            frame = "还没收到画面"
+        }
+        return "诊断：\(channel) · \(frame)"
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 Text("屏幕实时翻译").font(.title.bold())
-                Text(status).foregroundStyle(.secondary)
+                Text("先点下面的广播按钮开始读屏，再开悬浮窗，然后切到别的 App，译文会浮在上面。")
+                    .foregroundStyle(.secondary)
+                Text(diagnosticsText)
+                    .font(.footnote)
+                    .foregroundStyle(sharedChannelOK ? Color.secondary : Color.red)
+                Text(pip.statusText)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
 
                 Text("第一步：开始读屏").font(.title3.bold())
                 BroadcastPickerView()
@@ -33,8 +57,8 @@ struct ScreenTranslateView: View {
 
                 HStack(spacing: 12) {
                     Button {
+                        // 状态由 PiPManager 的真实回调决定，界面不预先声称已打开。
                         pip.start()
-                        status = "悬浮窗已打开，切到别的 App 试试。把小窗滑到屏幕边缘可以藏起来，拉回来继续看。"
                     } label: {
                         Label("打开悬浮窗", systemImage: "pip.enter")
                             .frame(maxWidth: .infinity, minHeight: 56)
@@ -79,8 +103,11 @@ struct ScreenTranslateView: View {
     }
 
     private func pollSharedStore() {
-        guard let snapshot = SharedStore.readSnapshot(),
-              snapshot.timestamp > lastTimestamp else { return }
+        sharedChannelOK = SharedConfig.isSharedContainerAvailable
+        guard let snapshot = SharedStore.readSnapshot() else { return }
+        lastFrameDate = Date(timeIntervalSince1970: snapshot.timestamp)
+        lastItemCount = snapshot.items.count
+        guard snapshot.timestamp > lastTimestamp else { return }
         lastTimestamp = snapshot.timestamp
 
         let untranslated = snapshot.items.map(\.text).filter { translations[$0] == nil }
@@ -119,18 +146,32 @@ struct BroadcastPickerView: UIViewRepresentable {
     func updateUIView(_ uiView: RPSystemBroadcastPickerView, context: Context) {}
 }
 
-/// 把 PiP 画面层挂进 SwiftUI
+/// 把 PiP 画面层挂进 SwiftUI。用 layoutSubviews 同步 layer 尺寸，
+/// 避免 SwiftUI 首次布局时 bounds 为零、之后 layer 尺寸不再更新导致预览全黑。
 struct PiPLayerHost: UIViewRepresentable {
     let layer: AVSampleBufferDisplayLayer
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
+    func makeUIView(context: Context) -> PiPLayerHostView {
+        let view = PiPLayerHostView()
         view.backgroundColor = .black
-        layer.frame = view.bounds
+        view.hostedLayer = layer
         layer.videoGravity = .resizeAspect
         view.layer.addSublayer(layer)
         return view
     }
-    func updateUIView(_ uiView: UIView, context: Context) {
-        layer.frame = uiView.bounds
+    func updateUIView(_ uiView: PiPLayerHostView, context: Context) {
+        if uiView.hostedLayer !== layer {
+            uiView.hostedLayer = layer
+            layer.videoGravity = .resizeAspect
+            uiView.layer.addSublayer(layer)
+        }
+        uiView.setNeedsLayout()
+    }
+}
+
+final class PiPLayerHostView: UIView {
+    var hostedLayer: AVSampleBufferDisplayLayer?
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        hostedLayer?.frame = bounds
     }
 }
