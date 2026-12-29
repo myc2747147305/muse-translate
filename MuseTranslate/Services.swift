@@ -303,3 +303,42 @@ struct UnavailableTranslator: TranslatorService {
                       userInfo: [NSLocalizedDescriptionKey: "翻译语言包未就绪，请联网后在系统设置里下载中英文语言包再试。"])
     }
 }
+
+/// 云端翻译（build 13 预留接口）：用户在屏幕翻译页填了服务器地址后，
+/// 整段文字发到自有中转服务器的 POST /translate，由服务器侧的大模型
+/// 翻译，复杂句质量比本机 Apple Translation 好。没填地址就完全不用，
+/// 走本机翻译；云端失败自动回退本机，不假装已接入。
+/// 协议：POST {服务器地址}/translate，JSON {"text":"...","from":"en","to":"zh-Hans"}，
+/// 可选 Authorization: Bearer <令牌>，返回 JSON {"translation":"..."}。
+struct CloudTranslator: TranslatorService {
+    var baseURLString: String
+    var token: String
+
+    func translate(_ text: String, from source: String, to target: String) async throws -> String {
+        let base = baseURLString.trimmingCharacters(in: .whitespaces)
+        guard let url = URL(string: base.hasSuffix("/") ? base + "translate" : base + "/translate"),
+              url.scheme == "https" || url.scheme == "http" else {
+            throw NSError(domain: "MuseTranslate", code: -2,
+                          userInfo: [NSLocalizedDescriptionKey: "云端翻译服务器地址不对，请检查后重试。"])
+        }
+        var request = URLRequest(url: url, timeoutInterval: 8)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let trimmedToken = token.trimmingCharacters(in: .whitespaces)
+        if !trimmedToken.isEmpty {
+            request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "text": text, "from": source, "to": target
+        ])
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let translation = object["translation"] as? String,
+              !translation.isEmpty else {
+            throw NSError(domain: "MuseTranslate", code: -3,
+                          userInfo: [NSLocalizedDescriptionKey: "云端翻译没返回结果，已改用本机翻译。"])
+        }
+        return translation
+    }
+}

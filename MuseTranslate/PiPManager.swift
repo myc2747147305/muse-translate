@@ -410,26 +410,21 @@ enum OverlayRenderer {
 }
 
 
-/// 译文面板模式（build 11，默认）：悬浮窗只显示译文列表、纯色底，
+/// 译文面板模式（build 11，默认）：悬浮窗只显示译文、纯色底，
 /// 不回放整屏截图，从根本上消除「悬浮窗拍到自己」的无限套娃。
-/// 代价是译文不再盖在英文原位置，靠中英对照列表对应。
+/// 代价是译文不再盖在英文原位置，靠中英对照对应。
 /// 720×960（3:4）比手机长屏比例更宽，悬浮窗里字更大、
 /// 系统捏合缩放的可用档位更实用。
+/// build 13：按「段」显示——OCR 行先过滤碎片、长文本行合并成段
+/// 整段翻译（见 TextBlocks），面板里中文段大字、英文段小字对照，
+/// 不再是一行行碎片。段落字号略小但能整段读完。
 enum PanelRenderer {
-    static func render(items: [OCRItem], translations: [String: String]) -> UIImage {
+    static func render(blocks: [TextBlock], translations: [String: String]) -> UIImage {
         let size = CGSize(width: 720, height: 960)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
-        // 按屏幕从上到下排序（Vision 坐标原点左下，y 大在上），去重。
-        var seen = Set<String>()
-        let ordered = items
-            .sorted { ($0.boxY + $0.boxH) > ($1.boxY + $1.boxH) }
-            .filter { seen.insert($0.text).inserted }
-        let pairs: [(en: String, zh: String?)] = ordered.prefix(8).map {
-            ($0.text, translations[$0.text])
-        }
         return renderer.image { ctx in
             UIColor(red: 0.07, green: 0.08, blue: 0.11, alpha: 1).setFill()
             ctx.fill(CGRect(origin: .zero, size: size))
@@ -439,7 +434,7 @@ enum PanelRenderer {
                 .foregroundColor: UIColor.white
             ])
             var y: CGFloat = 116
-            if pairs.isEmpty {
+            if blocks.isEmpty {
                 let hint = "正在识别屏幕文字…\n把英文页面停住几秒" as NSString
                 hint.draw(in: CGRect(x: 36, y: y, width: size.width - 72, height: 220),
                           withAttributes: [
@@ -448,32 +443,40 @@ enum PanelRenderer {
                           ])
                 return
             }
-            for pair in pairs {
-                if y > size.height - 130 { break }
-                let zh = (pair.zh?.isEmpty == false ? pair.zh! : "翻译中…") as NSString
+            for block in blocks.prefix(6) {
+                if y > size.height - 110 { break }
+                let zh = (translations[block.text]?.isEmpty == false
+                          ? translations[block.text]! : "翻译中…") as NSString
+                // 段落译文长，字号小一档换整段显示；短行保持大字。
+                let zhFontSize: CGFloat = block.isParagraph ? 40 : 46
                 let zhAttrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 46, weight: .bold),
+                    .font: UIFont.systemFont(ofSize: zhFontSize, weight: .bold),
                     .foregroundColor: UIColor.white
                 ]
+                let zhMaxHeight: CGFloat = block.isParagraph ? 300 : 150
                 let zhRect = zh.boundingRect(
-                    with: CGSize(width: size.width - 72, height: 150),
+                    with: CGSize(width: size.width - 72, height: zhMaxHeight),
                     options: [.usesLineFragmentOrigin], attributes: zhAttrs, context: nil)
+                let zhHeight = min(zhRect.height, zhMaxHeight)
                 zh.draw(in: CGRect(x: 36, y: y, width: size.width - 72,
-                                   height: min(zhRect.height, 150)),
+                                   height: zhHeight),
                         withAttributes: zhAttrs)
-                y += min(zhRect.height, 150) + 6
-                let en = pair.en as NSString
+                y += zhHeight + 6
+                if y > size.height - 60 { break }
+                let en = block.text as NSString
                 let enAttrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 30),
+                    .font: UIFont.systemFont(ofSize: 26),
                     .foregroundColor: UIColor(white: 0.62, alpha: 1)
                 ]
+                let enMaxHeight: CGFloat = block.isParagraph ? 110 : 80
                 let enRect = en.boundingRect(
-                    with: CGSize(width: size.width - 72, height: 80),
+                    with: CGSize(width: size.width - 72, height: enMaxHeight),
                     options: [.usesLineFragmentOrigin], attributes: enAttrs, context: nil)
+                let enHeight = min(enRect.height, enMaxHeight)
                 en.draw(in: CGRect(x: 36, y: y, width: size.width - 72,
-                                   height: min(enRect.height, 80)),
+                                   height: enHeight),
                         withAttributes: enAttrs)
-                y += min(enRect.height, 80) + 30
+                y += enHeight + 34
             }
         }
     }

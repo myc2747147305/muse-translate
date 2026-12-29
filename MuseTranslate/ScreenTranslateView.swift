@@ -23,6 +23,13 @@ struct ScreenTranslateView: View {
     /// screenshot=截图对照（译文盖原文位置，但悬浮窗会被广播拍到、套娃）。
     @AppStorage("translateDisplayMode") private var displayMode = "panel"
     @State private var lastTranslationAttempt: Date?
+    /// 云端翻译（可选）：填了服务器地址才走 POST /translate，
+    /// 没填就纯本机翻译。地址可与屏幕指引共用同一个中转服务器。
+    @AppStorage("translateServerURL") private var cloudServerURL = ""
+    @AppStorage("translateToken") private var cloudToken = ""
+    @State private var cloudStatusText = ""
+    @State private var cloudInFlight: Set<String> = []
+    @State private var cloudFailedAt: [String: Date] = [:]
 
     private var diagnosticsText: String {
         // 本机回环是主通道；App Group 只作回退，一并报出来方便定位。
@@ -42,7 +49,7 @@ struct ScreenTranslateView: View {
                 .pickerStyle(.segmented)
                 .onChange(of: displayMode) { _, _ in renderLatestFrame() }
                 Text(displayMode == "panel"
-                     ? "译文面板：悬浮窗只显示中文译文列表，不回放截图，所以不会出现悬浮窗套悬浮窗。译文按屏幕从上到下排，下面小字是英文原文。"
+                     ? "译文面板：悬浮窗只显示中文译文，不回放截图，所以不会套娃。长英文会先合并成整段再翻译，不再一行行切碎；菜单短词仍逐行。下面小字是英文原文。"
                      : "截图对照：译文盖在英文原位置，但广播会拍到悬浮窗本身，画面里会出现小窗套小窗。想清爽就切回译文面板。")
                     .font(.footnote).foregroundStyle(.secondary)
                 Text(diagnosticsText)
@@ -127,6 +134,20 @@ struct ScreenTranslateView: View {
                         .frame(maxWidth: .infinity, minHeight: 50)
                 }
                 .buttonStyle(.bordered)
+                Text("云端翻译（可选，复杂句更准）").font(.title3.bold())
+                TextField("服务器地址，如 https://example.com（不填=本机翻译）", text: $cloudServerURL)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                SecureField("令牌（没有可不填）", text: $cloudToken)
+                    .textFieldStyle(.roundedBorder)
+                Text(cloudServerURL.trimmingCharacters(in: .whitespaces).isEmpty
+                     ? "当前是本机翻译（苹果自带），不花流量、不用服务器，但复杂长句质量有限。填上中转服务器地址后，整段文字会发到服务器用大模型翻译，失败自动切回本机。"
+                     : "云端翻译已启用：整段文字会发到你填的服务器翻译（请只填自己信任的服务器），失败自动切回本机翻译。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                if !cloudStatusText.isEmpty {
+                    Text(cloudStatusText).font(.footnote).foregroundStyle(.secondary)
+                }
                 Text("常见系统词用固定译法（如 General=通用、Accessibility=辅助功能），其余走机器翻译。")
                     .font(.footnote).foregroundStyle(.secondary)
                 Text("说明：银行类 App 和部分视频 App 会把屏幕藏起来不让读，这是苹果的限制，任何翻译软件都一样。")
@@ -165,7 +186,7 @@ struct ScreenTranslateView: View {
         // 翻译重试：画面停住不动时没有新帧触发，未译完的词
         // 每 5 秒重试一次，不用用户动屏幕或重开 App。
         if !latestItems.isEmpty,
-           latestItems.contains(where: { translations[$0.text] == nil }),
+           neededTexts(for: latestItems).contains(where: { translations[$0] == nil }),
            lastTranslationAttempt.map({ Date().timeIntervalSince($0) > 5 }) ?? true {
             requestTranslations(for: latestItems)
         }
@@ -203,20 +224,86 @@ struct ScreenTranslateView: View {
         renderLatestFrame(items: snapshot.items)
     }
 
-    /// 先查系统词固定译法表，剩下的再走机器翻译。
+    /// 当前模式需要翻译的文本：面板模式按合并后的段落整段译；
+    /// 截图对照模式还要逐行译（标签贴原文位置）。
+    private func neededTexts(for items: [OCRItem]) -> [String] {
+        var texts = TextBlocks.makeBlocks(from: items).map(\.text)
+        if displayMode == "screenshot" {
+            texts += TextBlocks.filteredLines(items).map(\.text)
+        }
+        var seen = Set<String>()
+        return texts.filter { seen.insert($0).inserted }
+    }
+
+    /// 先查系统词固定译法表；填了云端服务器先走云端（整段大模型翻译），
+    /// 云端失败或没填地址再走本机 Apple Translation。
     private func requestTranslations(for items: [OCRItem]) {
+        let needed = neededTexts(for: items)
         var changed = false
-        for item in items where translations[item.text] == nil {
-            if let fixed = SystemGlossary.lookup(item.text) {
-                translations[item.text] = fixed
+        for text in needed where translations[text] == nil {
+            if let fixed = SystemGlossary.lookup(text) {
+                translations[text] = fixed
                 changed = true
             }
         }
         if changed { renderLatestFrame(items: items) }
-        let untranslated = items.map(\.text).filter { translations[$0] == nil }
+        // 缓存别无限涨：超过 500 条只留当前屏需要的。
+        if translations.count > 500 {
+            let keep = Set(needed)
+            translations = translations.filter { keep.contains($0.key) }
+        }
+        let untranslated = needed.filter { translations[$0] == nil }
         guard !untranslated.isEmpty else { return }
         lastTranslationAttempt = Date()
-        pendingTexts = Array(Set(untranslated))
+
+        let server = cloudServerURL.trimmingCharacters(in: .whitespaces)
+        if server.isEmpty {
+            requestLocalTranslations(untranslated)
+            return
+        }
+        // 云端：跳过正在请求和 30 秒内刚失败的，失败的回退本机。
+        let now = Date()
+        let cloudTexts = untranslated.filter {
+            !cloudInFlight.contains($0)
+                && (cloudFailedAt[$0].map { now.timeIntervalSince($0) > 30 } ?? true)
+        }
+        let localTexts = untranslated.filter { !cloudTexts.contains($0) && !cloudInFlight.contains($0) }
+        if !localTexts.isEmpty { requestLocalTranslations(localTexts) }
+        guard !cloudTexts.isEmpty else { return }
+        cloudInFlight.formUnion(cloudTexts)
+        let translator = CloudTranslator(baseURLString: server, token: cloudToken)
+        Task {
+            var cloudResults: [String: String] = [:]
+            var failed: [String] = []
+            for text in cloudTexts {
+                if let result = try? await translator.translate(text, from: "en", to: "zh-Hans") {
+                    cloudResults[text] = result
+                } else {
+                    failed.append(text)
+                }
+            }
+            let results = cloudResults
+            let failedTexts = failed
+            await MainActor.run {
+                cloudInFlight.subtract(cloudTexts)
+                if !results.isEmpty {
+                    translations.merge(results) { _, new in new }
+                    cloudStatusText = "云端翻译正常（最近一次成功）。"
+                }
+                if !failedTexts.isEmpty {
+                    for text in failedTexts { cloudFailedAt[text] = Date() }
+                    cloudStatusText = "云端翻译没成功，已自动改用本机翻译。检查服务器地址或稍后再试。"
+                    requestLocalTranslations(failedTexts)
+                }
+                renderLatestFrame()
+            }
+        }
+    }
+
+    private func requestLocalTranslations(_ texts: [String]) {
+        let pending = texts.filter { translations[$0] == nil }
+        guard !pending.isEmpty else { return }
+        pendingTexts = Array(Set(pending))
         if config == nil {
             config = TranslationSession.Configuration(
                 source: Locale.Language(identifier: "en"),
@@ -242,8 +329,10 @@ struct ScreenTranslateView: View {
         }
         let ocrItems = items ?? latestItems
         let composed = displayMode == "panel"
-            ? PanelRenderer.render(items: ocrItems, translations: translations)
-            : OverlayRenderer.render(frame: frame, items: ocrItems,
+            ? PanelRenderer.render(blocks: TextBlocks.makeBlocks(from: ocrItems),
+                                   translations: translations)
+            : OverlayRenderer.render(frame: frame,
+                                     items: TextBlocks.filteredLines(ocrItems),
                                      translations: translations)
         previewImage = composed
         let cw = composed.cgImage?.width ?? 0

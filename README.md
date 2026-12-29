@@ -27,7 +27,7 @@ project.yml           XcodeGen 工程定义（生成 .xcodeproj）
 - 扩展 Bundle ID：`com.muse.translate.broadcast`
 - App Group（工程声明值）：`group.com.muse.translate`
 - 最低系统：iOS 18.0（Translation framework 需要）
-- 当前版本：1.2（build 12）
+- 当前版本：1.2（build 13）
 
 ### 免费签名的 App Group 改写（1.1 修复）
 
@@ -188,3 +188,32 @@ open MuseTranslate.xcodeproj
   （General=通用、Accessibility=辅助功能、StandBy=待机显示、
   Wallpaper=墙纸等约 150 条），整行精确匹配优先，其余走
   Apple Translation 机器翻译；界面有中文说明。
+
+- build 13（1.2）：复杂句翻译质量（本地版）。
+  真机反馈：复杂英文逐行翻译太蹩脚——长句跨行被切碎分别译、
+  语序全乱，套娃区域碎片也被 OCR 塞满悬浮窗。改进（新增
+  TextBlocks.swift）：
+  1. 段落合并：OCR 行按位置排序后过滤再合并。只合并正文式
+     长行（词数≥4 或字符≥25、宽度够、字号相近、左边缘对齐、
+     行距小），菜单列表短行保持逐行，系统词表命中不合并；
+     段落最多 6 行/600 字符，行尾连字符正确拼接。合并后的
+     整段送 Apple Translation，译文面板按段显示（中文段大字、
+     英文段小字对照）；截图对照模式仍逐行贴标签。
+  2. 碎片过滤：太短、纯符号数字、字母占比低、中文多于英文
+     （套娃里译文标签被再识别）、完全重复的都丢掉；被更长
+     一行包含且字号小一截的套娃子串片段丢掉（正文重复日期
+     等字号正常的短尾行不误删）。
+  3. 云端翻译接口预留：屏幕翻译页可填服务器地址+令牌，
+     填了才走云端整段翻译，失败自动回退本机并中文提示；
+     没填明确提示当前是本机翻译、复杂句质量有限。
+     不假装已接入大模型——服务器端尚未搭建。
+
+### POST /translate — 云端整段翻译（与 /frame /instruction /search 同一中转服务器）
+- 请求头：`Content-Type: application/json`，可选 `Authorization: Bearer <令牌>`
+- 请求体 JSON：`{"text":"整段英文","from":"en","to":"zh-Hans"}`
+- 返回 200 + JSON：`{"translation":"整段中文译文"}`
+- App 端超时 8 秒；失败/超时自动回退本机 Apple Translation，
+  30 秒内不重复请求同一段。服务器地址建议用 https
+  （http 仅本机/局域网地址能通，iOS ATS 限制）。
+- 隐私：只有用户填了服务器地址后，识别出的文字段落才会发送；
+  屏幕画面本身不因此发送（指引模式另算）。
