@@ -59,6 +59,25 @@ final class FrameHub: ObservableObject {
         }
     }
 
+    /// 一键恢复：拆掉监听和所有连接重新来。广播扩展发现连接断开
+    /// 会在 1 秒后自动重连，画面随之恢复，不用重启广播或 App。
+    func restart() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.listener?.cancel()
+            self.listener = nil
+            for connection in self.connections.values { connection.cancel() }
+            self.connections.removeAll()
+            self.buffers.removeAll()
+            self.extensionConnected = false
+            self.didPrimeLocalNetwork = false
+            DispatchQueue.main.async {
+                self.statusText = "本机通道已重置，等待广播重新连接…"
+            }
+            self.start()
+        }
+    }
+
     private func handleListenerState(_ state: NWListener.State) {
         switch state {
         case .ready:
@@ -69,7 +88,11 @@ final class FrameHub: ObservableObject {
         case .failed(let error):
             listener?.cancel()
             listener = nil
-            publishStatus("本机通道启动失败：\(error.localizedDescription)")
+            publishStatus("本机通道启动失败：\(error.localizedDescription)，正在自动重试…")
+            // 自动恢复：2 秒后重新监听，不用用户杀 App 重开。
+            queue.asyncAfter(deadline: .now() + 2) { [weak self] in
+                self?.start()
+            }
         case .cancelled:
             listener = nil
         default:

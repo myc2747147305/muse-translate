@@ -131,6 +131,25 @@ final class PiPManager: NSObject, ObservableObject,
         }
     }
 
+    /// 一键恢复：悬浮窗卡住/黑屏/打不开时，拆掉 PiP controller
+    /// 和画面层状态重建，不用杀 App。重建后重新占用当前功能、
+    /// 喂占位图，等新帧进来自动恢复画面。
+    func reset() {
+        let source = activeSource
+        controller?.stopPictureInPicture()
+        possibleObservation?.invalidate()
+        possibleObservation = nil
+        controller = nil
+        isActive = false
+        isPossible = false
+        displayLayer.flush()
+        hasRealFrame = false
+        activeSource = nil
+        statusText = "悬浮窗已重置，正在恢复…"
+        prepare()
+        if let source { claim(source) }
+    }
+
     func stop() {
         controller?.stopPictureInPicture()
         if !isActive {

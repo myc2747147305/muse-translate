@@ -437,6 +437,22 @@ struct GuideView: View {
                      : "开始后切到你想操作的 App，红圈指哪里就点哪里，听语音提示一步步来。双指捏合可以缩放悬浮窗。")
                     .foregroundStyle(.secondary)
 
+                Button {
+                    // 一键恢复：重置悬浮窗和本机通道；指引保持当前模式重开。
+                    FrameHub.shared.restart()
+                    pip.reset()
+                    pip.start(for: .guide)
+                    if guide.isSelfTest {
+                        guide.startSelfTest { image, _ in
+                            pip.enqueue(image: image, from: .guide)
+                        }
+                    }
+                } label: {
+                    Label("画面不对？一键恢复", systemImage: "arrow.clockwise")
+                        .frame(maxWidth: .infinity, minHeight: 50)
+                }
+                .buttonStyle(.bordered)
+
                 if guideMode == "server" {
                     Text("隐私提示").font(.title3.bold())
                     Text("指引开启期间，你的屏幕画面会发送到上面填写的服务器，仅用于让缪斯看屏幕指路。不要在指引时打开银行、密码等敏感页面；不用时点「停止」，画面立即不再发送。")

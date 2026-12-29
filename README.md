@@ -27,7 +27,7 @@ project.yml           XcodeGen 工程定义（生成 .xcodeproj）
 - 扩展 Bundle ID：`com.muse.translate.broadcast`
 - App Group（工程声明值）：`group.com.muse.translate`
 - 最低系统：iOS 18.0（Translation framework 需要）
-- 当前版本：1.2（build 11）
+- 当前版本：1.2（build 12）
 
 ### 免费签名的 App Group 改写（1.1 修复）
 
@@ -176,3 +176,15 @@ open MuseTranslate.xcodeproj
   4. 悬浮窗大小：iOS PiP 由系统控制，用户双指捏合缩放、
      拖动移位、滑到边缘隐藏，App 不能任意拉边框改大小；
      译文面板 3:4 比例让缩放档位更实用，界面已加中文提示。
+
+- build 12（1.2）：自动/一键恢复 + 系统词固定译法。
+  真机反馈：偶发故障重开 App 才好；General 被译成「将军」。
+  恢复路径：FrameHub 监听失败 2 秒后自动重试；翻译页轮询
+  看门狗自动拉起通道；广播扩展发送卡死超过 3 秒自动断开
+  重连；未译完的词画面停住时每 5 秒自动重试；翻译/指引页
+  均有「画面不对？一键恢复」按钮（重置 PiP controller +
+  画面层 + 本机通道，广播扩展自动重连，不用杀 App）。
+  译法：新增 SystemGlossary 高频系统界面词固定译法表
+  （General=通用、Accessibility=辅助功能、StandBy=待机显示、
+  Wallpaper=墙纸等约 150 条），整行精确匹配优先，其余走
+  Apple Translation 机器翻译；界面有中文说明。

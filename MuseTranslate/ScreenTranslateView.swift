@@ -22,6 +22,7 @@ struct ScreenTranslateView: View {
     /// 悬浮窗显示模式：panel=译文面板（默认，不套娃）；
     /// screenshot=截图对照（译文盖原文位置，但悬浮窗会被广播拍到、套娃）。
     @AppStorage("translateDisplayMode") private var displayMode = "panel"
+    @State private var lastTranslationAttempt: Date?
 
     private var diagnosticsText: String {
         // 本机回环是主通道；App Group 只作回退，一并报出来方便定位。
@@ -115,6 +116,19 @@ struct ScreenTranslateView: View {
 
                 Text("小技巧：悬浮窗可以拖动换位置，双指捏合可以放大缩小（苹果系统控制大小，不能像安卓那样任意拉边框）。滑到屏幕边缘可以藏起来。")
                     .font(.footnote).foregroundStyle(.secondary)
+                Button {
+                    // 一键恢复：重置悬浮窗和本机通道，广播扩展会自动重连。
+                    FrameHub.shared.restart()
+                    pip.reset()
+                    pip.start(for: .translate)
+                    renderLatestFrame()
+                } label: {
+                    Label("画面不对？一键恢复", systemImage: "arrow.clockwise")
+                        .frame(maxWidth: .infinity, minHeight: 50)
+                }
+                .buttonStyle(.bordered)
+                Text("常见系统词用固定译法（如 General=通用、Accessibility=辅助功能），其余走机器翻译。")
+                    .font(.footnote).foregroundStyle(.secondary)
                 Text("说明：银行类 App 和部分视频 App 会把屏幕藏起来不让读，这是苹果的限制，任何翻译软件都一样。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
@@ -146,6 +160,15 @@ struct ScreenTranslateView: View {
     }
 
     private func pollFrames() {
+        // 看门狗：通道监听若已死掉，轮询时自动拉起（幂等）。
+        FrameHub.shared.start()
+        // 翻译重试：画面停住不动时没有新帧触发，未译完的词
+        // 每 5 秒重试一次，不用用户动屏幕或重开 App。
+        if !latestItems.isEmpty,
+           latestItems.contains(where: { translations[$0.text] == nil }),
+           lastTranslationAttempt.map({ Date().timeIntervalSince($0) > 5 }) ?? true {
+            requestTranslations(for: latestItems)
+        }
         // 广播停了（超过 6 秒没新帧）就自动关悬浮窗，不自己再弹。
         if pip.isActive, let last = frameHub.lastFrameDate,
            Date().timeIntervalSince(last) > 6 {
@@ -176,18 +199,31 @@ struct ScreenTranslateView: View {
         }
         lastTimestamp = snapshot.timestamp
 
-        let untranslated = snapshot.items.map(\.text).filter { translations[$0] == nil }
-        if !untranslated.isEmpty {
-            pendingTexts = Array(Set(untranslated))
-            if config == nil {
-                config = TranslationSession.Configuration(
-                    source: Locale.Language(identifier: "en"),
-                    target: Locale.Language(identifier: "zh-Hans"))
-            } else {
-                config?.invalidate()
+        requestTranslations(for: snapshot.items)
+        renderLatestFrame(items: snapshot.items)
+    }
+
+    /// 先查系统词固定译法表，剩下的再走机器翻译。
+    private func requestTranslations(for items: [OCRItem]) {
+        var changed = false
+        for item in items where translations[item.text] == nil {
+            if let fixed = SystemGlossary.lookup(item.text) {
+                translations[item.text] = fixed
+                changed = true
             }
         }
-        renderLatestFrame(items: snapshot.items)
+        if changed { renderLatestFrame(items: items) }
+        let untranslated = items.map(\.text).filter { translations[$0] == nil }
+        guard !untranslated.isEmpty else { return }
+        lastTranslationAttempt = Date()
+        pendingTexts = Array(Set(untranslated))
+        if config == nil {
+            config = TranslationSession.Configuration(
+                source: Locale.Language(identifier: "en"),
+                target: Locale.Language(identifier: "zh-Hans"))
+        } else {
+            config?.invalidate()
+        }
     }
 
     private func renderLatestFrame(items: [OCRItem]? = nil) {

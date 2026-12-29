@@ -21,6 +21,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var connection: NWConnection?
     private var connectionReady = false
     private var sendInFlight = false
+    private var sendStartTime: TimeInterval = 0
     private var reconnectWorkItem: DispatchWorkItem?
     private var broadcastActive = false
 
@@ -90,6 +91,17 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private func sendFrame(snapshot: OCRSnapshot, jpeg: Data) {
         netQueue.async { [weak self] in
             guard let self else { return }
+            // 发送卡死看门狗：上一帧超过 3 秒没回调就断开重连，
+            // 不让一帧堵死整条通道（表现为画面冻住、重开才好）。
+            if self.sendInFlight,
+               Date().timeIntervalSince1970 - self.sendStartTime > 3 {
+                self.connection?.cancel()
+                self.connection = nil
+                self.connectionReady = false
+                self.sendInFlight = false
+                self.scheduleReconnect()
+                return
+            }
             guard self.connectionReady, let conn = self.connection,
                   !self.sendInFlight,
                   let packet = FrameTransport.framePacket(snapshot: snapshot, jpeg: jpeg)
@@ -98,6 +110,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 return
             }
             self.sendInFlight = true
+            self.sendStartTime = Date().timeIntervalSince1970
             conn.send(content: packet, completion: .contentProcessed { [weak self] error in
                 guard let self else { return }
                 self.sendInFlight = false
