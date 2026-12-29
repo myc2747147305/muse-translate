@@ -27,7 +27,7 @@ project.yml           XcodeGen 工程定义（生成 .xcodeproj）
 - 扩展 Bundle ID：`com.muse.translate.broadcast`
 - App Group（工程声明值）：`group.com.muse.translate`
 - 最低系统：iOS 18.0（Translation framework 需要）
-- 当前版本：1.2（build 4）
+- 当前版本：1.2（build 5）
 
 ### 免费签名的 App Group 改写（1.1 修复）
 
@@ -128,3 +128,5 @@ open MuseTranslate.xcodeproj
 
 中转服务职责：存最新帧 → Muse 看图判断下一步 → 写入指令。
 隐私：仅指引开启期间发送画面，点「停止」立即停发；不要在指引时打开敏感页面。
+
+- build 5：悬浮窗改纯手动——禁止切 App 自动弹出和自动重试，只能点「打开悬浮窗」；有「关闭悬浮窗」按钮；停止广播（6 秒无新帧）或切回 App 自动关闭，手动关掉后不会自己再弹。

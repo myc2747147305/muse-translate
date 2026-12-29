@@ -6,6 +6,7 @@ import AVFoundation
 struct ScreenTranslateView: View {
     // 单例保活：切 tab / 切 App 时悬浮窗不被释放。
     @ObservedObject private var pip = PiPManager.shared
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var frameHub = FrameHub.shared
     @State private var translations: [String: String] = [:]
     @State private var pendingTexts: [String] = []
@@ -60,7 +61,7 @@ struct ScreenTranslateView: View {
                     Button {
                         pip.stop()
                     } label: {
-                        Label("关闭", systemImage: "pip.exit").frame(minHeight: 56)
+                        Label("关闭悬浮窗", systemImage: "pip.exit").frame(minHeight: 56)
                     }
                     .buttonStyle(.bordered)
                 }
@@ -78,6 +79,10 @@ struct ScreenTranslateView: View {
             try? AVAudioSession.sharedInstance().setActive(true)
         }
         .onReceive(timer) { _ in pollFrames() }
+        .onChange(of: scenePhase) { _, phase in
+            // 切回 App 就自动关悬浮窗，不让它一直飘着；想再开手动点。
+            if phase == .active { pip.stop() }
+        }
         .translationTask(config) { session in
             let texts = pendingTexts
             guard !texts.isEmpty else { return }
@@ -96,6 +101,11 @@ struct ScreenTranslateView: View {
     }
 
     private func pollFrames() {
+        // 广播停了（超过 6 秒没新帧）就自动关悬浮窗，不自己再弹。
+        if pip.isActive, let last = frameHub.lastFrameDate,
+           Date().timeIntervalSince(last) > 6 {
+            pip.stop()
+        }
         // 主通道：本机回环收到的最新帧。
         if frameHub.frameSequence != lastSeenSequence,
            let snapshot = frameHub.latestSnapshot,

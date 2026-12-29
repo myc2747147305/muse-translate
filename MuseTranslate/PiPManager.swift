@@ -29,7 +29,6 @@ final class PiPManager: NSObject, ObservableObject,
     private var controller: AVPictureInPictureController?
     private var possibleObservation: NSKeyValueObservation?
     private var hasRealFrame = false
-    private var startRetryWorkItem: DispatchWorkItem?
 
     override init() {
         super.init()
@@ -61,8 +60,9 @@ final class PiPManager: NSObject, ObservableObject,
                 sampleBufferDisplayLayer: displayLayer, playbackDelegate: self)
             let pipController = AVPictureInPictureController(contentSource: source)
             pipController.delegate = self
-            // 切到别的 App 时允许系统自动把内嵌预览转成悬浮窗。
-            pipController.canStartPictureInPictureAutomaticallyFromInline = true
+            // 纯手动：禁止系统在切 App 时自动把内嵌预览转成悬浮窗，
+            // 只能由用户点「打开悬浮窗」启动（真机反馈自动弹出很烦）。
+            pipController.canStartPictureInPictureAutomaticallyFromInline = false
             controller = pipController
             isPossible = pipController.isPictureInPicturePossible
             possibleObservation = pipController.observe(
@@ -89,30 +89,16 @@ final class PiPManager: NSObject, ObservableObject,
             statusText = "悬浮窗已经打开，切到别的 App 就能看到。"
             return
         }
-        statusText = "正在打开悬浮窗…"
         if controller.isPictureInPicturePossible {
+            statusText = "正在打开悬浮窗…"
             controller.startPictureInPicture()
-            return
+        } else {
+            // 不自动重试弹出：没准备好就如实提示，等用户再点一次。
+            statusText = "悬浮窗暂时打不开：系统还没准备好。先确认预览里有画面，再点一次「打开悬浮窗」。"
         }
-        // 刚喂完占位图时 possible 可能还没翻 true，给系统一点时间再试一次；
-        // 仍不行就把真实状态说清楚，而不是假装已打开。
-        startRetryWorkItem?.cancel()
-        let retry = DispatchWorkItem { [weak self] in
-            guard let self, let controller = self.controller else { return }
-            if controller.isPictureInPictureActive {
-                self.statusText = "悬浮窗已经打开，切到别的 App 就能看到。"
-            } else if controller.isPictureInPicturePossible {
-                controller.startPictureInPicture()
-            } else {
-                self.statusText = "悬浮窗暂时打不开：系统还没准备好。先确认预览里有画面，再点一次「打开悬浮窗」。"
-            }
-        }
-        startRetryWorkItem = retry
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: retry)
     }
 
     func stop() {
-        startRetryWorkItem?.cancel()
         controller?.stopPictureInPicture()
         if !isActive {
             statusText = "悬浮窗已关闭。"
