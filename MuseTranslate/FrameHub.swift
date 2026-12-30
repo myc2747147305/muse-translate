@@ -46,8 +46,9 @@ final class FrameHub: ObservableObject {
             do {
                 let listener = try NWListener(using: params)
                 self.listener = listener
-                listener.stateUpdateHandler = { [weak self] state in
-                    self?.handleListenerState(state)
+                listener.stateUpdateHandler = { [weak self, weak listener] state in
+                    guard let listener else { return }
+                    self?.handleListenerState(state, from: listener)
                 }
                 listener.newConnectionHandler = { [weak self] connection in
                     self?.accept(connection)
@@ -78,7 +79,11 @@ final class FrameHub: ObservableObject {
         }
     }
 
-    private func handleListenerState(_ state: NWListener.State) {
+    private func handleListenerState(_ state: NWListener.State, from source: NWListener) {
+        // 一键恢复重启后，旧监听的 cancelled/failed 回调可能迟到；
+        // 不认身份就把新监听的引用清掉，看门狗随即再起一个抢同一端口，
+        // 失败→2 秒重试循环，画面断断续续。只处理当前监听的回调。
+        guard listener === source else { return }
         switch state {
         case .ready:
             publishStatus(extensionConnected

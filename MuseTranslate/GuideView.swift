@@ -130,6 +130,23 @@ final class GuideService: ObservableObject {
             }
             return
         }
+        // 自家界面检测：广播拍到的主要是缪斯翻译自己时（用户在
+        // App 里+悬浮窗同屏），冻结上一帧指引图，不上传、不再
+        // 合成含悬浮窗的画面喂回去，避免无限套娃（build 14）。
+        let ownUIMarkers = ["缪斯翻译", "屏幕指引", "悬浮窗", "一键恢复",
+                            "开始自测", "开始指引", "指引模式", "开始读屏"]
+        let markerHits = ownUIMarkers.filter { marker in
+            snapshot.items.contains { $0.text.contains(marker) }
+        }.count
+        if markerHits >= 2 {
+            await MainActor.run {
+                status = "检测到自家界面（防套娃）：已冻结上一帧指引，切到别的 App 自动恢复。"
+                if let frozen = lastComposedImage {
+                    onFrame(frozen, lastInstruction)
+                }
+            }
+            return
+        }
         let isNewFrame = snapshot.timestamp > lastFrameTimestamp
         if isNewFrame {
             lastFrameTimestamp = snapshot.timestamp
@@ -385,7 +402,20 @@ struct GuideView: View {
                 // PiP 画面层挂在 App 根部右下角小窗，翻译/指引共用，
                 // 切页不重新挂载、不互相抢（build 10 把宿主只放翻译页，
                 // 指引页开窗时宿主不在当前页，表现为黑屏刷新不出来）。
-                if let preview = guide.lastComposedImage {
+                // 悬浮窗开着时藏起预览图：广播会把预览图+悬浮窗
+                // 一起拍回去再合成，无限套娃（build 14 真机反馈）。
+                if pip.isActive {
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(Color.black)
+                        .frame(width: 180, height: 320)
+                        .overlay {
+                            Text("悬浮窗开着\n预览图先藏起来\n防套娃")
+                                .multilineTextAlignment(.center)
+                                .foregroundStyle(.white)
+                        }
+                    Text("指引预览图（悬浮窗开着时隐藏）")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else if let preview = guide.lastComposedImage {
                     Image(uiImage: preview)
                         .resizable()
                         .scaledToFit()

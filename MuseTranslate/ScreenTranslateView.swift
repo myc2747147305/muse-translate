@@ -21,7 +21,13 @@ struct ScreenTranslateView: View {
     @State private var renderDiagnosticText = "渲染诊断：还没收到帧。"
     /// 悬浮窗显示模式：panel=译文面板（默认，不套娃）；
     /// screenshot=截图对照（译文盖原文位置，但悬浮窗会被广播拍到、套娃）。
-    @AppStorage("translateDisplayMode") private var displayMode = "panel"
+    /// build 14 换新键名：旧键 translateDisplayMode 里存过的 screenshot
+    /// 会盖掉默认值，导致用户没选也一直套娃（真机截图合成图 720×1564
+    /// 就是截图对照模式）。新键默认 panel，旧值直接作废。
+    @AppStorage("translateDisplayModeV2") private var displayMode = "panel"
+    /// 截图对照模式下最后一帧「干净」合成图；检测到画面主要是自家
+    /// 界面时冻结这一帧，不再把套娃画面喂回悬浮窗。
+    @State private var lastCleanComposed: UIImage?
     @State private var lastTranslationAttempt: Date?
     /// 云端翻译（可选）：填了服务器地址才走 POST /translate，
     /// 没填就纯本机翻译。地址可与屏幕指引共用同一个中转服务器。
@@ -76,7 +82,20 @@ struct ScreenTranslateView: View {
                 // 两边对照能一眼分清是解码/合成坏了还是画面层坏了。
                 HStack(alignment: .top, spacing: 16) {
                     VStack(spacing: 6) {
-                        if let previewImage {
+                        // 悬浮窗开着时预览图必须藏起来：广播会把
+                        // 「预览图+悬浮窗」一起拍回去再渲染，形成
+                        // 无限套娃（build 14 真机反馈）。藏起来只留
+                        // 占位文字，反馈环就断了。
+                        if pip.isActive {
+                            RoundedRectangle(cornerRadius: 12)
+                                .fill(Color.black)
+                                .frame(width: 180, height: 320)
+                                .overlay {
+                                    Text("悬浮窗开着\n预览图先藏起来\n防套娃")
+                                        .multilineTextAlignment(.center)
+                                        .foregroundStyle(.white)
+                                }
+                        } else if let previewImage {
                             Image(uiImage: previewImage)
                                 .resizable()
                                 .scaledToFit()
@@ -328,13 +347,36 @@ struct ScreenTranslateView: View {
             return
         }
         let ocrItems = items ?? latestItems
+        // 自家界面检测：OCR 里出现多个自家标志词，说明广播拍到的
+        // 主要是缪斯翻译自己（用户在 App 里+悬浮窗同屏）。
+        let ownUIMarkers = ["缪斯翻译", "屏幕实时翻译", "悬浮窗", "一键恢复",
+                            "译文面板", "截图对照", "渲染诊断", "画面层",
+                            "开始读屏", "打开悬浮窗"]
+        let markerHits = ownUIMarkers.filter { marker in
+            ocrItems.contains { $0.text.contains(marker) }
+        }.count
+        let looksLikeOwnUI = markerHits >= 2
+        if displayMode != "panel", looksLikeOwnUI, let frozen = lastCleanComposed {
+            // 截图对照模式防套娃：冻结上一帧干净译文，不把含悬浮窗
+            // 的画面再合成喂回去；切到别的 App 后标志词消失自动恢复。
+            if !pip.isActive { previewImage = frozen }
+            renderDiagnosticText = "渲染诊断：检测到自家界面（防套娃），已冻结上一帧译文，切到别的 App 自动恢复。"
+            pip.enqueue(image: frozen, from: .translate)
+            return
+        }
+        // 面板模式也把自家界面文字过滤掉，不翻译自己。
+        let cleanItems = ocrItems.filter { item in
+            !ownUIMarkers.contains { item.text.contains($0) }
+        }
         let composed = displayMode == "panel"
-            ? PanelRenderer.render(blocks: TextBlocks.makeBlocks(from: ocrItems),
+            ? PanelRenderer.render(blocks: TextBlocks.makeBlocks(from: cleanItems),
                                    translations: translations)
             : OverlayRenderer.render(frame: frame,
-                                     items: TextBlocks.filteredLines(ocrItems),
+                                     items: TextBlocks.filteredLines(cleanItems),
                                      translations: translations)
-        previewImage = composed
+        if !looksLikeOwnUI { lastCleanComposed = composed }
+        // 悬浮窗开着时不更新预览图（界面上也已隐藏），断反馈环。
+        if !pip.isActive { previewImage = composed }
         let cw = composed.cgImage?.width ?? 0
         let ch = composed.cgImage?.height ?? 0
         renderDiagnosticText = String(

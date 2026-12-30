@@ -41,6 +41,11 @@ final class PiPManager: NSObject, ObservableObject,
     private var controller: AVPictureInPictureController?
     private var possibleObservation: NSKeyValueObservation?
     private var hasRealFrame = false
+    /// 一键恢复进行中：旧 PiP 还在异步停止时不能立刻重建 controller
+    /// 并 start，否则新旧窗口动画叠在一起、同一 displayLayer 被两个
+    /// controller 抢，悬浮窗就会抖。等 DidStop 回调再重建+重启。
+    private var isResetting = false
+    private var pendingStartSource: Source?
 
     override init() {
         super.init()
@@ -113,6 +118,13 @@ final class PiPManager: NSObject, ObservableObject,
     }
 
     func start() {
+        // 恢复中（旧窗还没停完）：先记下要重启谁，DidStop 后统一重建再开，
+        // 不在旧窗停止动画期间对新 controller 调 startPictureInPicture。
+        if isResetting {
+            pendingStartSource = activeSource ?? pendingStartSource
+            statusText = "悬浮窗已重置，正在恢复…"
+            return
+        }
         prepare()
         guard let controller else {
             statusText = "悬浮窗打不开：系统不支持画中画。"
@@ -135,8 +147,27 @@ final class PiPManager: NSObject, ObservableObject,
     /// 和画面层状态重建，不用杀 App。重建后重新占用当前功能、
     /// 喂占位图，等新帧进来自动恢复画面。
     func reset() {
-        let source = activeSource
-        controller?.stopPictureInPicture()
+        guard !isResetting else { return }
+        // 旧窗还在显示：stop 是异步的，必须等 DidStop 再拆重建。
+        // 以前同步拆掉并立刻 start，新旧窗口动画+同一画面层被抢，
+        // 表现为点完一键恢复悬浮窗抖动。
+        if let controller, controller.isPictureInPictureActive {
+            isResetting = true
+            pendingStartSource = activeSource
+            statusText = "悬浮窗已重置，正在恢复…"
+            controller.stopPictureInPicture()
+            return
+        }
+        // 没在显示就不用等回调；也不在这里 start，调用方紧接着会 start，
+        // 避免对新 controller 连调两次 startPictureInPicture。
+        finishReset(restart: false)
+    }
+
+    /// 真正拆掉旧 controller 并重建；异步停止完成时顺势重新打开。
+    private func finishReset(restart: Bool) {
+        let source = pendingStartSource ?? activeSource
+        isResetting = false
+        pendingStartSource = nil
         possibleObservation?.invalidate()
         possibleObservation = nil
         controller = nil
@@ -147,7 +178,21 @@ final class PiPManager: NSObject, ObservableObject,
         activeSource = nil
         statusText = "悬浮窗已重置，正在恢复…"
         prepare()
-        if let source { claim(source) }
+        if let source {
+            claim(source)
+            if restart {
+                start()
+                // 新 controller 的 isPossible 可能晚一拍才变 true，
+                // 只补一次延迟重试（不是轮询），免得恢复完还要手动再点。
+                if !isActive {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                        guard let self, !self.isResetting, !self.isActive,
+                              self.activeSource == source else { return }
+                        self.start()
+                    }
+                }
+            }
+        }
     }
 
     func stop() {
@@ -160,6 +205,8 @@ final class PiPManager: NSObject, ObservableObject,
     /// 把一帧合成图送进 PiP。带来源校验：当前占用者不是自己时丢弃，
     /// 切 tab 后翻译页的定时器还在跑也不会抢指引的悬浮窗（反之亦然）。
     func enqueue(image: UIImage, from source: Source) {
+        // 恢复中旧窗还没停完，帧先丢弃，避免和占位图/新窗帧尺寸来回跳。
+        guard !isResetting else { return }
         if activeSource == nil { claim(source) }
         guard activeSource == source else { return }
         hasRealFrame = true
@@ -274,7 +321,12 @@ final class PiPManager: NSObject, ObservableObject,
 
     /// 中文占位图：广播还没开始 / 还没收到画面时，悬浮窗里显示这个而不是黑屏。
     private static func placeholderImage(source: Source? = nil) -> UIImage {
-        let size = CGSize(width: 720, height: 1280)
+        // 占位图比例必须和该功能的真实帧一致（翻译面板 720×960、
+        // 指引 720×1280），否则恢复时占位图→真实帧宽高比跳变，
+        // 系统会动画缩放 PiP 窗口，看起来就是抖一下。
+        let size = source == .guide
+            ? CGSize(width: 720, height: 1280)
+            : CGSize(width: 720, height: 960)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
@@ -317,11 +369,13 @@ final class PiPManager: NSObject, ObservableObject,
 
     func pictureInPictureControllerWillStartPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
+        guard pictureInPictureController === controller else { return }
         statusText = "正在打开悬浮窗…"
     }
 
     func pictureInPictureControllerDidStartPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
+        guard pictureInPictureController === controller else { return }
         isActive = true
         statusText = "悬浮窗已打开，切到别的 App 就能看到。把小窗滑到屏幕边缘可以藏起来，拉回来继续看。"
     }
@@ -329,6 +383,7 @@ final class PiPManager: NSObject, ObservableObject,
     func pictureInPictureController(
         _ pictureInPictureController: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: Error) {
+        guard pictureInPictureController === controller else { return }
         isActive = false
         statusText = "悬浮窗打开失败：\(error.localizedDescription)。先确认预览里有画面，再点一次。"
     }
@@ -338,6 +393,13 @@ final class PiPManager: NSObject, ObservableObject,
 
     func pictureInPictureControllerDidStopPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
+        // 一键恢复：旧窗停稳了才重建+重启，这是止抖的关键一步。
+        if isResetting, pictureInPictureController === controller {
+            finishReset(restart: true)
+            return
+        }
+        // 旧 controller 的迟到回调不能覆盖新窗状态。
+        guard pictureInPictureController === controller else { return }
         isActive = false
         statusText = "悬浮窗已关闭。"
     }
